@@ -35,6 +35,10 @@ async function bootstrap() {
   });
 
   const port = Number(process.env.ADMIN_PORT) || 3100;
+  const trustProxy = process.env.TRUST_PROXY;
+  if (trustProxy) {
+    app.set('trust proxy', trustProxy === 'true' ? 1 : Number(trustProxy));
+  }
   await app.listen(port, '0.0.0.0');
   console.log(`Admin service listening on http://localhost:${port}`);
 
