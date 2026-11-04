@@ -38,7 +38,9 @@ export class UsersAdminService {
       qb.andWhere('u.banned_at IS NULL');
     }
     qb.orderBy('u.created_at', 'DESC');
-    qb.skip((query.page - 1) * query.pageSize).take(query.pageSize);
+    const page = Math.max(Math.floor(Number(query.page) || 1), 1);
+    const pageSize = Math.min(Math.max(Math.floor(Number(query.pageSize) || 20), 1), 100);
+    qb.skip((page - 1) * pageSize).take(pageSize);
     const [items, total] = await qb.getManyAndCount();
     return { total, items };
   }

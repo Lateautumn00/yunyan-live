@@ -25,6 +25,7 @@ export interface AdminItem {
   status: string;
   last_login_at: string | null;
   created_at: string;
+  token_version: number;
 }
 
 export interface UserItem {
@@ -140,6 +141,7 @@ export class AdminService {
     status: string;
     lastLoginAt: Date | null;
     createdAt: Date;
+    tokenVersion: number;
   }): AdminItem {
     return {
       id: a.id,
@@ -148,7 +150,8 @@ export class AdminService {
       role: a.role,
       status: a.status,
       last_login_at: a.lastLoginAt ? a.lastLoginAt.toISOString() : null,
-      created_at: a.createdAt.toISOString()
+      created_at: a.createdAt.toISOString(),
+      token_version: a.tokenVersion
     };
   }
 
@@ -253,6 +256,52 @@ export class AdminService {
     if (!target) throw grpcError(status.NOT_FOUND, 'admin not found');
     await this.adminsService.setStatus(data.admin_id, data.status);
     return ok({}) as unknown as CommonResult;
+  }
+
+  async changeOwnPassword(data: {
+    admin_id: string;
+    old_password: string;
+    new_password: string;
+  }): Promise<AdminGetResult> {
+    const target = await this.adminsService.findById(data.admin_id);
+    if (!target) throw grpcError(status.NOT_FOUND, 'admin not found');
+    const changed = await this.adminsService.changePassword(
+      data.admin_id,
+      data.old_password,
+      data.new_password
+    );
+    if (!changed) throw grpcError(status.INVALID_ARGUMENT, '旧密码错误');
+    const admin = await this.adminsService.findById(data.admin_id);
+    if (!admin) throw grpcError(status.NOT_FOUND, 'admin not found');
+    return ok({ data: this.toAdminItem(admin) }) as unknown as AdminGetResult;
+  }
+
+  async resetAdminPassword(data: {
+    admin_id: string;
+    new_password: string;
+  }): Promise<CommonResult> {
+    const target = await this.adminsService.findById(data.admin_id);
+    if (!target) throw grpcError(status.NOT_FOUND, 'admin not found');
+    if (target.role === 1) {
+      throw grpcError(status.PERMISSION_DENIED, '不能重置其他超级管理员密码');
+    }
+    await this.adminsService.resetPassword(data.admin_id, data.new_password);
+    return ok({}) as unknown as CommonResult;
+  }
+
+  async deleteAdmin(
+    data: { admin_id: string },
+    actorId: string
+  ): Promise<{ username: string; role: number }> {
+    const target = await this.adminsService.findById(data.admin_id);
+    if (!target) throw grpcError(status.NOT_FOUND, 'admin not found');
+    const result = await this.adminsService.removeGuarded(data.admin_id, actorId);
+    if (result === 'self') throw grpcError(status.INVALID_ARGUMENT, '不能删除自己的账号');
+    if (result === 'not_found') throw grpcError(status.NOT_FOUND, 'admin not found');
+    if (result === 'last_superadmin') {
+      throw grpcError(status.FAILED_PRECONDITION, '不能删除最后一个启用的超级管理员');
+    }
+    return { username: target.username, role: target.role };
   }
 
   async listUsers(data: {

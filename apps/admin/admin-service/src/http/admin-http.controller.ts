@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -6,6 +7,7 @@ import {
   Get,
   Inject,
   Param,
+  ParseUUIDPipe,
   Post,
   Query,
   Request,
@@ -26,10 +28,26 @@ import {
   ok,
   type AuditPublisher
 } from '@yunyan-live/nest-shared';
-import { AdminService, type UserItem } from '../admin/admin.service';
+import { AdminService, type AdminItem, type UserItem } from '../admin/admin.service';
 import { LiveAdminService } from '../live-admin/live-admin.service';
 import { JanusClient } from './janus.client';
 import { LoginThrottleGuard } from './login-throttle.guard';
+import {
+  AdminListQueryDto,
+  AdminRoleDto,
+  AdminStatusDto,
+  AuditLogQueryDto,
+  BanUserDto,
+  ChangeOwnPasswordDto,
+  CreateAdminDto,
+  DeleteRecordingsDto,
+  LiveRoomListQueryDto,
+  LoginDto,
+  ResetPasswordDto,
+  RoomScopedListQueryDto,
+  UserListQueryDto,
+  UserRoleDto
+} from './dto/admin-http.dto';
 
 interface AdminRequestUser {
   user: {
@@ -41,12 +59,13 @@ interface AdminRequestUser {
   ip?: string;
 }
 
-/**
- * 管理后台 HTTP 面（批次 7 / GAP-F8 收口为单进程服务）：
- * - 数据面直连共享库（本服务内的 AdminService/UsersAdminService/LiveAdminService/...）
- * - 鉴权独立：AdminJwtStrategy（audience=admin）+ AdminRolesGuard
- * - 副作用：封禁踢会话（Redis）、删除直播间（Janus destroy + 软删）、审计（RabbitMQ）
- */
+interface AdminRequest {
+  requestId?: string;
+  ip?: string;
+}
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 @Controller('admin')
 export class AdminHttpController {
   constructor(
@@ -62,13 +81,13 @@ export class AdminHttpController {
 
   @Post('login')
   @UseGuards(LoginThrottleGuard)
-  async login(
-    @Body() body: { username: string; password: string },
-    @Request() req: { requestId?: string; ip?: string }
-  ) {
+  async login(@Body() body: LoginDto, @Request() req: AdminRequest) {
     let result: Awaited<ReturnType<AdminService['adminLogin']>>;
     try {
-      result = await this.adminService.adminLogin(body);
+      result = await this.adminService.adminLogin({
+        username: body.username,
+        password: body.password
+      });
     } catch (err) {
       this.audit.publish({
         actor: body.username,
@@ -82,15 +101,6 @@ export class AdminHttpController {
     }
 
     const admin = result.data;
-    const token = this.jwtService.sign(
-      {
-        sub: admin.id,
-        username: admin.username,
-        role: admin.role,
-        aud: 'admin'
-      },
-      { expiresIn: '7d' }
-    );
     this.audit.publish({
       actor: admin.id,
       action: AUDIT_ACTIONS.ADMIN_LOGIN_OK,
@@ -99,6 +109,20 @@ export class AdminHttpController {
       requestId: req.requestId,
       ip: req.ip
     });
+    return this.signAdminToken(admin);
+  }
+
+  private signAdminToken(admin: AdminItem) {
+    const token = this.jwtService.sign(
+      {
+        sub: admin.id,
+        username: admin.username,
+        role: admin.role,
+        aud: 'admin',
+        ver: admin.token_version
+      },
+      { expiresIn: '7d' }
+    );
     return {
       token,
       expiresIn: JWT_EXPIRES_IN_SECONDS,
@@ -126,6 +150,18 @@ export class AdminHttpController {
     return err;
   }
 
+  private adminViewItem(a: AdminItem) {
+    return {
+      id: a.id,
+      username: a.username,
+      email: a.email,
+      role: a.role,
+      status: a.status,
+      lastLoginAt: a.last_login_at,
+      createdAt: a.created_at
+    };
+  }
+
   // ---------- 当前管理员信息 ----------
 
   @Get('me')
@@ -133,14 +169,28 @@ export class AdminHttpController {
   async me(@Request() req: AdminRequestUser) {
     const result = await this.adminService.getAdmin({ admin_id: req.user.adminId });
     const data = result.data;
-    return {
-      id: data.id,
-      username: data.username,
-      email: data.email,
-      role: data.role,
-      status: data.status,
-      lastLoginAt: data.last_login_at
-    };
+    return this.adminViewItem(data);
+  }
+
+  // ---------- 改自己密码（任意角色；成功后返回新 token） ----------
+
+  @Post('me/password')
+  @UseGuards(AdminJwtAuthGuard)
+  async changeMyPassword(@Body() body: ChangeOwnPasswordDto, @Request() req: AdminRequestUser) {
+    const result = await this.adminService.changeOwnPassword({
+      admin_id: req.user.adminId,
+      old_password: body.oldPassword,
+      new_password: body.newPassword
+    });
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_PASSWORD_CHANGE,
+      targetType: 'admin',
+      targetId: result.data.id,
+      requestId: req.requestId,
+      ip: req.ip
+    });
+    return this.signAdminToken(result.data);
   }
 
   // ---------- 管理员账号管理（仅超管） ----------
@@ -148,26 +198,22 @@ export class AdminHttpController {
   @Get('admins')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async listAdmins(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '20',
-    @Query('keyword') keyword = ''
-  ) {
+  async listAdmins(@Query() query: AdminListQueryDto) {
     const result = await this.adminService.listAdmins({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 20,
-      keyword
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? ''
     });
-    return { total: result.total ?? 0, items: result.items ?? [] };
+    return {
+      total: result.total ?? 0,
+      items: (result.items ?? []).map(a => this.adminViewItem(a))
+    };
   }
 
   @Post('admins')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async createAdmin(
-    @Body() body: { username: string; email?: string; password: string; role?: number },
-    @Request() req: AdminRequestUser
-  ) {
+  async createAdmin(@Body() body: CreateAdminDto, @Request() req: AdminRequestUser) {
     const result = await this.adminService.createAdmin(
       {
         username: body.username,
@@ -186,15 +232,15 @@ export class AdminHttpController {
       ip: req.ip,
       detail: { username: body.username, role: body.role ?? 2 }
     });
-    return ok(result.data ?? {});
+    return ok(result.data ? this.adminViewItem(result.data) : {});
   }
 
   @Post('admins/:id/role')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
   async updateAdminRole(
-    @Param('id') adminId: string,
-    @Body() body: { role: number },
+    @Param('id', ParseUUIDPipe) adminId: string,
+    @Body() body: AdminRoleDto,
     @Request() req: AdminRequestUser
   ) {
     const result = await this.adminService.updateAdminRole(
@@ -217,8 +263,8 @@ export class AdminHttpController {
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
   async setAdminStatus(
-    @Param('id') adminId: string,
-    @Body() body: { status: string },
+    @Param('id', ParseUUIDPipe) adminId: string,
+    @Body() body: AdminStatusDto,
     @Request() req: AdminRequestUser
   ) {
     const result = await this.adminService.setAdminStatus(
@@ -237,24 +283,59 @@ export class AdminHttpController {
     return result;
   }
 
+  @Post('admins/:id/password')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async resetAdminPassword(
+    @Param('id', ParseUUIDPipe) adminId: string,
+    @Body() body: ResetPasswordDto,
+    @Request() req: AdminRequestUser
+  ) {
+    const result = await this.adminService.resetAdminPassword({
+      admin_id: adminId,
+      new_password: body.newPassword
+    });
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_PASSWORD_RESET,
+      targetType: 'admin',
+      targetId: adminId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { byAdmin: true }
+    });
+    return result;
+  }
+
+  @Delete('admins/:id')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async deleteAdmin(@Param('id', ParseUUIDPipe) adminId: string, @Request() req: AdminRequestUser) {
+    const target = await this.adminService.deleteAdmin({ admin_id: adminId }, req.user.adminId);
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_ADMIN_DELETE,
+      targetType: 'admin',
+      targetId: adminId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { username: target.username, role: target.role, byAdmin: true }
+    });
+    return ok({});
+  }
+
   // ---------- 用户管理（读：超管/运营；写：仅超管） ----------
 
   @Get('users')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listUsers(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '20',
-    @Query('keyword') keyword = '',
-    @Query('role') role = '',
-    @Query('status') status = ''
-  ) {
+  async listUsers(@Query() query: UserListQueryDto) {
     const result = await this.adminService.listUsers({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 20,
-      keyword,
-      role: role ? Number(role) : -1,
-      status: status || '-1'
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? '',
+      role: query.role ?? -1,
+      status: query.status ?? ''
     });
     return {
       total: result.total ?? 0,
@@ -274,7 +355,7 @@ export class AdminHttpController {
   @Get('users/:id')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async getUser(@Param('id') userId: string) {
+  async getUser(@Param('id', ParseUUIDPipe) userId: string) {
     const result = await this.adminService.getUser({ user_id: userId });
     const u = result.data;
     return {
@@ -293,13 +374,12 @@ export class AdminHttpController {
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
   async banUser(
-    @Param('id') userId: string,
-    @Body() body: { reason?: string },
+    @Param('id', ParseUUIDPipe) userId: string,
+    @Body() body: BanUserDto,
     @Request() req: AdminRequestUser
   ) {
     const reason = body.reason ?? 'admin.ban';
     const result = await this.adminService.banUser({ user_id: userId, reason }, req.user.adminId);
-    // 封禁三语义之一：踢掉该用户全部在线会话（Redis session:kick 广播）
     await this.sessionService.revokeAllSessions(userId);
     this.audit.publish({
       actor: req.user.adminId,
@@ -316,7 +396,7 @@ export class AdminHttpController {
   @Post('users/:id/unban')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async unbanUser(@Param('id') userId: string, @Request() req: AdminRequestUser) {
+  async unbanUser(@Param('id', ParseUUIDPipe) userId: string, @Request() req: AdminRequestUser) {
     const result = await this.adminService.unbanUser({ user_id: userId }, req.user.adminId);
     this.audit.publish({
       actor: req.user.adminId,
@@ -333,8 +413,8 @@ export class AdminHttpController {
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
   async setUserRole(
-    @Param('id') userId: string,
-    @Body() body: { role: number },
+    @Param('id', ParseUUIDPipe) userId: string,
+    @Body() body: UserRoleDto,
     @Request() req: AdminRequestUser
   ) {
     const result = await this.adminService.setUserRole(
@@ -358,23 +438,15 @@ export class AdminHttpController {
   @Get('live/rooms')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listLiveRooms(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '20',
-    @Query('keyword') keyword = '',
-    @Query('status') status = '0',
-    @Query('type') type = '-1',
-    @Query('startTime') startTime = '',
-    @Query('endTime') endTime = ''
-  ) {
+  async listLiveRooms(@Query() query: LiveRoomListQueryDto) {
     const result = await this.adminService.listLiveRooms({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 20,
-      keyword,
-      status: Number(status) || 0,
-      type: Number(type),
-      start_time_ms: startTime,
-      end_time_ms: endTime
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? '',
+      status: query.status ?? 0,
+      type: query.type ?? -1,
+      start_time_ms: query.startTime ?? '',
+      end_time_ms: query.endTime ?? ''
     });
     return {
       total: result.total ?? 0,
@@ -411,17 +483,12 @@ export class AdminHttpController {
   @Get('live/recordings')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listRecordings(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '20',
-    @Query('keyword') keyword = '',
-    @Query('roomId') roomId = ''
-  ) {
+  async listRecordings(@Query() query: RoomScopedListQueryDto) {
     const result = await this.adminService.listRecordings({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 20,
-      keyword,
-      room_id: roomId
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? '',
+      room_id: query.roomId ?? ''
     });
     return {
       total: result.total ?? 0,
@@ -436,12 +503,12 @@ export class AdminHttpController {
   @Post('live/recordings/delete')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async deleteRecordings(
-    @Body() body: { by: 'room' | 'video'; ids: string[] },
-    @Request() req: AdminRequestUser
-  ) {
-    const ids = Array.isArray(body.ids) ? body.ids.filter(Boolean) : [];
+  async deleteRecordings(@Body() body: DeleteRecordingsDto, @Request() req: AdminRequestUser) {
+    const ids = body.ids.filter(Boolean);
     if (ids.length === 0) return ok({ deleted: 0 });
+    const invalid =
+      body.by === 'video' ? ids.find(id => !UUID_RE.test(id)) : ids.find(id => id.length > 50);
+    if (invalid) throw new BadRequestException(`非法 id: ${invalid}`);
     if (body.by === 'video') {
       await this.liveAdminService.deleteVideosByIds(ids);
       this.audit.publish({
@@ -471,17 +538,12 @@ export class AdminHttpController {
   @Get('live/coursewares')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listCoursewares(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '20',
-    @Query('keyword') keyword = '',
-    @Query('roomId') roomId = ''
-  ) {
+  async listCoursewares(@Query() query: RoomScopedListQueryDto) {
     const result = await this.adminService.listCoursewares({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 20,
-      keyword,
-      room_id: roomId
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? '',
+      room_id: query.roomId ?? ''
     });
     return {
       total: result.total ?? 0,
@@ -492,7 +554,7 @@ export class AdminHttpController {
   @Delete('live/coursewares/:id')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async deleteCourseware(@Param('id') id: string, @Request() req: AdminRequestUser) {
+  async deleteCourseware(@Param('id', ParseUUIDPipe) id: string, @Request() req: AdminRequestUser) {
     await this.liveAdminService.deleteCourseware(id);
     this.audit.publish({
       actor: req.user.adminId,
@@ -519,21 +581,14 @@ export class AdminHttpController {
   @Get('audit/logs')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listAuditLogs(
-    @Query('page') page = '1',
-    @Query('pageSize') pageSize = '50',
-    @Query('action') action = '',
-    @Query('actor') actor = '',
-    @Query('from') from = '',
-    @Query('to') to = ''
-  ) {
+  async listAuditLogs(@Query() query: AuditLogQueryDto) {
     const result = await this.adminService.listAuditLogs({
-      page: Number(page) || 1,
-      page_size: Number(pageSize) || 50,
-      action,
-      actor,
-      from_ms: from,
-      to_ms: to
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 50,
+      action: query.action ?? '',
+      actor: query.actor ?? '',
+      from_ms: query.from !== undefined ? String(query.from) : '',
+      to_ms: query.to !== undefined ? String(query.to) : ''
     });
     return {
       total: result.total ?? 0,

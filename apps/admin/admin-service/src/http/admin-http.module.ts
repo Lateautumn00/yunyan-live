@@ -4,6 +4,7 @@ import { JwtModule } from '@nestjs/jwt';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { Admin, User } from '@yunyan-live/shared';
 import {
+  ADMIN_TOKEN_CHECKER,
   AdminJwtAuthGuard,
   AdminJwtStrategy,
   AdminRolesGuard,
@@ -49,7 +50,8 @@ import { JanusClient } from './janus.client';
     AdminJwtStrategy,
     AdminJwtAuthGuard,
     AdminRolesGuard,
-    LoginThrottleGuard
+    LoginThrottleGuard,
+    { provide: ADMIN_TOKEN_CHECKER, useExisting: AdminsService }
   ]
 })
 export class AdminHttpModule {}
