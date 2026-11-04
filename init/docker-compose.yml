@@ -198,6 +198,10 @@
       RABBITMQ_URL: amqp://${RABBITMQ_USER:?}:${RABBITMQ_PASSWORD:?}@rabbitmq:5672
       JANUS_URL: http://janus-gateway:8088
       METRICS_PORT: '9467'
+      # 反代层数：admin-web nginx 前置，登录限流要取 X-Forwarded-For 里的真实客户端 IP
+      TRUST_PROXY: '1'
+      # 浏览器直连 3100 时的放行来源（走 nginx 同源 /api 反代时不触发 CORS）
+      CORS_ORIGINS: 'http://localhost:8848'
     depends_on:
       postgres:
         condition: service_healthy
