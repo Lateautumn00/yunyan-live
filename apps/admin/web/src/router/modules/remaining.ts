@@ -12,6 +12,35 @@ export default [
     }
   },
   {
+    path: '/error/403',
+    name: 'Error403',
+    component: () => import('@/views/error/403.vue'),
+    meta: {
+      title: $t('menus.pureForbidden'),
+      showLink: false
+    }
+  },
+  {
+    path: '/account',
+    component: Layout,
+    redirect: '/account/settings',
+    meta: {
+      title: $t('menus.pureAccount'),
+      showLink: false
+    },
+    children: [
+      {
+        path: '/account/settings',
+        name: 'AccountSettings',
+        component: () => import('@/views/account/index.vue'),
+        meta: {
+          title: $t('menus.pureAccount'),
+          showLink: false
+        }
+      }
+    ]
+  },
+  {
     path: '/redirect',
     component: Layout,
     meta: {

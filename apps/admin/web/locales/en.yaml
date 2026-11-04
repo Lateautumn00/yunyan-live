@@ -79,6 +79,10 @@ menus:
   adminDashboard: Dashboard
   adminAudit: Audit Logs
   adminAuditLogs: Audit Log Viewer
+  adminAdminsMgmt: Admin Accounts
+  adminAdminsList: Admin List
+  pureAccount: Account Settings
+  pureForbidden: Forbidden
   pureTable: Table
   pureSysManagement: System Manage
   pureUser: User Manage

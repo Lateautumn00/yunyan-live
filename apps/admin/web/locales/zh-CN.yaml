@@ -79,6 +79,10 @@ menus:
   adminDashboard: 数据看板
   adminAudit: 审计日志
   adminAuditLogs: 审计日志查看
+  adminAdminsMgmt: 管理员管理
+  adminAdminsList: 管理员列表
+  pureAccount: 账号设置
+  pureForbidden: 无访问权限
   pureTable: 表格
   pureSysManagement: 系统管理
   pureUser: 用户管理

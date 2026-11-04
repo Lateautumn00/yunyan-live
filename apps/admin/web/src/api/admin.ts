@@ -84,6 +84,19 @@ export const setAdminStatus = (adminId: string, status: string) =>
     data: { status }
   });
 
+export const resetAdminPassword = (adminId: string, newPassword: string) =>
+  http.request<{ code: number; msg: string }>('post', `/admin/admins/${adminId}/password`, {
+    data: { newPassword }
+  });
+
+export const deleteAdmin = (adminId: string) =>
+  http.request<{ code: number; msg: string }>('delete', `/admin/admins/${adminId}`);
+
+export const changeMyPassword = (oldPassword: string, newPassword: string) =>
+  http.request<AdminLoginResult>('post', '/admin/me/password', {
+    data: { oldPassword, newPassword }
+  });
+
 export const listUsers = (params: {
   page?: number;
   pageSize?: number;

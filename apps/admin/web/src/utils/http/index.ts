@@ -10,7 +10,8 @@ import type {
   PureHttpRequestConfig
 } from './types.d';
 import { stringify } from 'qs';
-import { getToken, formatToken } from '@/utils/auth';
+import { ElMessage } from 'element-plus';
+import { getToken, formatToken, removeToken } from '@/utils/auth';
 
 // 相关配置请参考：www.axios-js.com/zh-cn/docs/#axios-request-config-1
 const defaultConfig: AxiosRequestConfig = {
@@ -46,6 +47,19 @@ function unwrapEnvelope<T>(body: T): T {
     return (body as unknown as { data: T }).data;
   }
   return body;
+}
+
+let unauthorizedHandling = false;
+
+function handleUnauthorized(): void {
+  if (unauthorizedHandling) return;
+  unauthorizedHandling = true;
+  removeToken();
+  ElMessage.error('登录已失效，请重新登录');
+  window.location.replace('/login');
+  window.setTimeout(() => {
+    unauthorizedHandling = false;
+  }, 1000);
 }
 
 class PureHttp {
@@ -112,7 +126,11 @@ class PureHttp {
       (error: PureHttpError) => {
         const $error = error;
         $error.isCancelRequest = Axios.isCancel($error);
-        // 所有的响应异常 区分来源为取消请求/非取消请求
+        const status = $error.response?.status;
+        const url = String($error.config?.url ?? '');
+        if (status === 401 && !url.endsWith('/admin/login')) {
+          handleUnauthorized();
+        }
         return Promise.reject($error);
       }
     );
