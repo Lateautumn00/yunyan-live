@@ -60,6 +60,7 @@ CREATE TABLE public.admins (
     last_login_at timestamp with time zone,
     created_at timestamp with time zone DEFAULT now() NOT NULL,
     updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    token_version integer DEFAULT 0 NOT NULL,
     CONSTRAINT admins_role_check CHECK (((role = 1) OR (role = 2))),
     CONSTRAINT admins_status_check CHECK ((((status)::text = 'active'::text) OR ((status)::text = 'disabled'::text)))
 );

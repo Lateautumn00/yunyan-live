@@ -42,4 +42,7 @@ export class Admin {
 
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' })
   updatedAt: Date;
+
+  @Column({ name: 'token_version', type: 'int', default: 0 })
+  tokenVersion: number;
 }

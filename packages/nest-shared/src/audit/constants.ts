@@ -25,6 +25,9 @@ export const AUDIT_ACTIONS = {
   ADMIN_ROLE_CHANGE: 'admin.role_change',
   ADMIN_ADMIN_CREATE: 'admin.admin_create',
   ADMIN_ADMIN_STATUS_CHANGE: 'admin.status_change',
+  ADMIN_ADMIN_DELETE: 'admin.admin_delete',
+  ADMIN_PASSWORD_CHANGE: 'admin.password_change',
+  ADMIN_PASSWORD_RESET: 'admin.password_reset',
   ADMIN_LOGIN_OK: 'admin.login.ok',
   ADMIN_LOGIN_FAILED: 'admin.login.failed'
 } as const;
