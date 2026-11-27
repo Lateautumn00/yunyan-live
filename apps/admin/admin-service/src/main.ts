@@ -25,7 +25,10 @@ async function bootstrap() {
   app.use('/metrics', metricsRequestHandler(metrics));
 
   app.useGlobalPipes(new ValidationPipe(validationPipeOptions));
-  app.useGlobalFilters(new RpcExceptionFilter(), new HttpExceptionFilter());
+  // 注意：Nest 对全局过滤器执行 filters.reverse()，后注册者先执行。
+  // HttpExceptionFilter 是 @Catch() 全匹配，必须先注册（即后执行），否则会抢先
+  // 吞掉 RpcException，把 NOT_FOUND 等 gRPC 语义错误全打成 500。
+  app.useGlobalFilters(new HttpExceptionFilter(), new RpcExceptionFilter());
   app.useGlobalInterceptors(new ResponseInterceptor());
 
   app.enableCors({

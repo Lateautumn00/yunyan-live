@@ -831,7 +831,7 @@ export class LiveAdminService {
               COALESCE(a.started, 0)::int AS "startedRooms",
               a.avg_sec,
               COALESCE(a.online_sec, 0) AS online_sec
-       FROM generate_series($1::timestamptz, $2::timestamptz, $3::interval) g(bucket)
+       FROM generate_series($1::timestamptz, $2::timestamptz, ('1 ' || $3)::interval) g(bucket)
        LEFT JOIN LATERAL (
          -- 先按房间分组算跨度（Postgres 禁止 AVG 内嵌 MAX/MIN 聚合），外层再求均值
          SELECT COUNT(*) FILTER (WHERE p.started)::int AS started,
@@ -847,10 +847,10 @@ export class LiveAdminService {
            FROM live_rooms r
            LEFT JOIN user_watch_times w
              ON w.room_id = r."roomId" AND w.joined_at >= g.bucket
-            AND w.joined_at < g.bucket + $3::interval
+            AND w.joined_at < g.bucket + ('1 ' || $3)::interval
            WHERE r."deletedAt" IS NULL
              AND r."startTime" >= g.bucket
-             AND r."startTime" < g.bucket + $3::interval
+             AND r."startTime" < g.bucket + ('1 ' || $3)::interval
              ${teacherCond}
            GROUP BY r."roomId", r."liveStartedAt"
          ) p

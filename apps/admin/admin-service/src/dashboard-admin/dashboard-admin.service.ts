@@ -62,7 +62,7 @@ export class DashboardAdminService {
     const rows = (await this.dataSource.query(`
       SELECT COUNT(DISTINCT wt.user_id)::bigint AS n
       FROM user_watch_times wt
-      JOIN live_rooms r ON r.id = wt.room_id
+      JOIN live_rooms r ON r."roomId" = wt.room_id
       WHERE wt.left_at IS NULL AND r.status = 2 AND r."deletedAt" IS NULL
     `)) as Record<string, unknown>[];
     return Number(rows[0]?.n ?? 0);
