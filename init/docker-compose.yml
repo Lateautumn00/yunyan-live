@@ -121,6 +121,8 @@
     volumes:
       # 与 janus-gateway 同宿主目录，保证录制文件两侧可见（宿主机路径随 init/.env 部署环境）
       - /home/janus/recordings:/home/janus/recordings
+      # 课件上传目录持久化（P1a-12：admin-service 经 uploadsdata 同卷读取做预览/下载）
+      - uploadsdata:/app/apps/server/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -202,6 +204,12 @@
       TRUST_PROXY: '1'
       # 浏览器直连 3100 时的放行来源（走 nginx 同源 /api 反代时不触发 CORS）
       CORS_ORIGINS: 'http://localhost:8848'
+      # P1a-12 M2/M5 资产下载：与 gateway 同一宿主目录（录制/课件文件两侧可见）
+      RECORDINGS_DIR: /home/janus/recordings
+      UPLOADS_DIR: /app/uploads
+    volumes:
+      - /home/janus/recordings:/home/janus/recordings
+      - uploadsdata:/app/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -444,6 +452,7 @@ volumes:
   promdata:
   amdata:
   yjsreplay:
+  uploadsdata:
 
 # GAP-S10b 网络边界：
 # - edge   正常桥接（可出网 + 宿主 loopback 端口发布）；仅边缘面服务与共享基础设施在列

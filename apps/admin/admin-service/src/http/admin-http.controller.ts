@@ -1,3 +1,7 @@
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：admin-service HTTP 控制器
+ * （登录/JWT 签发、用户与直播间管理、导出、详情聚合与页签端点）。
+ */
 import {
   BadRequestException,
   Body,
@@ -6,18 +10,24 @@ import {
   ForbiddenException,
   Get,
   Inject,
+  NotFoundException,
   Param,
   ParseUUIDPipe,
   Post,
   Query,
   Request,
+  Res,
   ServiceUnavailableException,
   UnauthorizedException,
   UseGuards
 } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { RpcException } from '@nestjs/microservices';
+import { ClientGrpc } from '@nestjs/microservices';
+import { firstValueFrom, Observable } from 'rxjs';
 import { status as GrpcStatus } from '@grpc/grpc-js';
+import type { Response } from 'express';
+import { createReadStream } from 'node:fs';
 import {
   AdminJwtAuthGuard,
   AdminRoles,
@@ -31,6 +41,7 @@ import {
 } from '@yunyan-live/nest-shared';
 import { AdminService, type AdminItem, type UserItem } from '../admin/admin.service';
 import { DashboardAdminService } from '../dashboard-admin/dashboard-admin.service';
+import { ExportAdminService } from '../export-admin/export-admin.service';
 import { LiveAdminService } from '../live-admin/live-admin.service';
 import { JanusClient } from './janus.client';
 import { LoginThrottleGuard } from './login-throttle.guard';
@@ -43,6 +54,7 @@ import {
   BanUserDto,
   ChangeOwnPasswordDto,
   CreateAdminDto,
+  CreateExportDto,
   DeleteRecordingsDto,
   ForceOfflineDto,
   LiveRoomListQueryDto,
@@ -50,7 +62,14 @@ import {
   ResetPasswordDto,
   RoomScopedListQueryDto,
   UserListQueryDto,
-  UserRoleDto
+  UserRoleDto,
+  UsersExportFiltersDto,
+  WatchSummaryQueryDto,
+  CheckinRecordsQueryDto,
+  RoomStatsQueryDto,
+  RegistrationTrendQueryDto,
+  AttendanceQueryDto,
+  RoomTrendQueryDto
 } from './dto/admin-http.dto';
 
 interface AdminRequestUser {
@@ -79,7 +98,10 @@ export class AdminHttpController {
     private readonly jwtService: JwtService,
     private readonly sessionService: SessionService,
     private readonly dashboardAdminService: DashboardAdminService,
-    @Inject(AUDIT_PUBLISHER) private readonly audit: AuditPublisher
+    private readonly exportAdminService: ExportAdminService,
+    @Inject(AUDIT_PUBLISHER) private readonly audit: AuditPublisher,
+    // U7（P1a-8）：auth-service gRPC 客户端，触发密码重置邮件（admin-service 不直发邮件）
+    @Inject('AUTH_GRPC') private readonly authClient: ClientGrpc
   ) {}
 
   // ---------- 登录（免鉴权，限流 5 次/60s） ----------
@@ -383,6 +405,26 @@ export class AdminHttpController {
   }
 
   /**
+   * W2/U8 注册趋势（P1a-6，同一查询两处展示）：日/周分桶 + 窗口内角色分布。
+   * 必须声明在 users/:id 之前，否则被参数路由吞掉（ParseUUIDPipe 400）。
+   * 窗口缺省近 7 天（§9），结束早于开始 → 400。
+   */
+  @Get('users/registration-trend')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async registrationTrend(@Query() query: RegistrationTrendQueryDto) {
+    const to = query.to ?? Date.now();
+    const from = query.from ?? to - 7 * 24 * 60 * 60 * 1000;
+    if (from > to) throw new BadRequestException('开始时间不得晚于结束时间');
+    const result = await this.adminService.registrationTrend({
+      from_ms: from,
+      to_ms: to,
+      granularity: query.granularity ?? 'day'
+    });
+    return result.data;
+  }
+
+  /**
    * 用户详情：默认脱敏（两角色一致）；超管可带 reveal=1 取完整邮箱，
    * 并记 admin.view_sensitive 审计（需求 §4.2 交互规则）。
    */
@@ -420,6 +462,59 @@ export class AdminHttpController {
       bannedBy: u.banned_by,
       createdAt: u.created_at
     };
+  }
+
+  /**
+   * U2 用户详情聚合（admin-console P1a-2，§4.2）：房间/观看/签到汇总 + 会话在线。
+   * 会话在线是 Redis 语义：故障 → online=null，前端展示「暂不可用」，不得当离线。
+   */
+  @Get('users/:id/summary')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async getUserSummary(@Param('id', ParseUUIDPipe) userId: string) {
+    const result = await this.adminService.getUserSummary({ user_id: userId });
+    const onlineMap = await this.sessionService.getOnlineStatus([userId]);
+    return {
+      ...result.data,
+      sessionOnline: onlineMap ? (onlineMap.get(userId) ?? false) : null
+    };
+  }
+
+  /**
+   * U7 触发密码重置邮件（P1a-8，role 1）：admin-service → auth-service SendResetEmail →
+   * mail-service SendCode（复用验证码邮件流程，禁 admin-service 直发邮件）。
+   * 邮箱未注册也返回成功（不泄露账号存在性，与自助流程一致）；成功后写审计
+   * admin.user_reset_email_sent；gRPC 不可用 → 503 如实报错，不记成功审计。
+   */
+  @Post('users/:id/reset-email')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async triggerResetEmail(
+    @Param('id', ParseUUIDPipe) userId: string,
+    @Request() req: AdminRequestUser
+  ) {
+    const user = await this.adminService.getUser({ user_id: userId });
+    const email = user.data.email;
+    const auth = this.authClient.getService<{
+      sendResetEmail(data: { email: string }): Observable<{ code: string; msg: string }>;
+    }>('AuthService');
+    try {
+      await firstValueFrom(auth.sendResetEmail({ email }));
+    } catch (err) {
+      throw new ServiceUnavailableException(
+        `邮件服务暂不可用，未触发（${err instanceof Error ? err.message : 'gRPC error'}）`
+      );
+    }
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_USER_RESET_EMAIL_SENT,
+      targetType: 'user',
+      targetId: userId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { email }
+    });
+    return { sent: true };
   }
 
   @Post('users/:id/ban')
@@ -546,6 +641,162 @@ export class AdminHttpController {
   async getLiveRoom(@Param('roomId') roomId: string) {
     const result = await this.adminService.getLiveRoom({ room_id: roomId });
     return result.data;
+  }
+
+  /** C3 详情-参与人页签（P1a-3）：名册 + 最后离开 + 在线 */
+  @Get('live/rooms/:roomId/participants')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomParticipants(@Param('roomId') roomId: string, @Query() query: AdminListQueryDto) {
+    const result = await this.adminService.listRoomParticipants({
+      room_id: roomId,
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? ''
+    });
+    return { total: result.total ?? 0, items: result.items ?? [] };
+  }
+
+  /** C4 详情-进出房记录页签（P1a-3）：用户 + 时间窗筛选 */
+  @Get('live/rooms/:roomId/watch-records')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomWatchRecords(
+    @Param('roomId') roomId: string,
+    @Query() query: RoomScopedListQueryDto
+  ) {
+    const result = await this.adminService.listRoomWatchRecords({
+      room_id: roomId,
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? '',
+      from_ms: query.from,
+      to_ms: query.to
+    });
+    return { total: result.total ?? 0, items: result.items ?? [] };
+  }
+
+  /** C5 详情-观看时长汇总页签（P1a-3）：sort 白名单 seconds|sessions */
+  @Get('live/rooms/:roomId/watch-summary')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomWatchSummary(
+    @Param('roomId') roomId: string,
+    @Query() query: WatchSummaryQueryDto
+  ) {
+    const result = await this.adminService.listRoomWatchSummary({
+      room_id: roomId,
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      sort: query.sort ?? 'seconds'
+    });
+    return { total: result.total ?? 0, items: result.items ?? [] };
+  }
+
+  /** C6 详情-签到轮次页签（P1a-4）：轮次全量 + 应到/实到/出勤率 */
+  @Get('live/rooms/:roomId/checkin-sessions')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomCheckinSessions(@Param('roomId') roomId: string) {
+    const result = await this.adminService.listRoomCheckinSessions({ room_id: roomId });
+    return { items: result.items ?? [] };
+  }
+
+  /**
+   * C7 签到明细（P1a-4）：按轮次分页（sessionId 复用 keyword 参数，uuid 校验），
+   * onlyMissing=1 仅应到未签；先校验轮次属于该房间，防跨房间枚举明细。
+   */
+  @Get('live/rooms/:roomId/checkin-records')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomCheckinRecords(
+    @Param('roomId') roomId: string,
+    @Query() query: CheckinRecordsQueryDto
+  ) {
+    const sessionId = query.keyword ?? '';
+    if (!UUID_RE.test(sessionId)) throw new BadRequestException('sessionId 必填（uuid）');
+    const sessions = await this.adminService.listRoomCheckinSessions({ room_id: roomId });
+    if (!sessions.items?.some(s => s.id === sessionId)) {
+      throw new NotFoundException('签到轮次不属于该房间');
+    }
+    const result = await this.adminService.listRoomCheckinRecords({
+      session_id: sessionId,
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      only_missing: query.onlyMissing === '1'
+    });
+    return { total: result.total ?? 0, items: result.items ?? [] };
+  }
+
+  /**
+   * C10 课堂统计（P1a-5）：开播率/平均时长/平均在线/出勤与观看分布。
+   * 时间窗必填口径走 §9 默认近 7 天（未传时服务端补默认），结束早于开始 → 400。
+   */
+  @Get('live/stats')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async getRoomStats(@Query() query: RoomStatsQueryDto) {
+    const to = query.to ?? Date.now();
+    const from = query.from ?? to - 7 * 24 * 60 * 60 * 1000;
+    if (from > to) throw new BadRequestException('开始时间不得晚于结束时间');
+    const result = await this.adminService.getRoomStats({
+      from_ms: from,
+      to_ms: to,
+      teacher_id: query.teacherId
+    });
+    return result.data;
+  }
+
+  /**
+   * W4 课堂趋势（P1a-7）：分桶开播数/平均时长/平均在线；窗口缺省近 7 天。
+   */
+  @Get('live/trend')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async getRoomTrend(@Query() query: RoomTrendQueryDto) {
+    const to = query.to ?? Date.now();
+    const from = query.from ?? to - 7 * 24 * 60 * 60 * 1000;
+    if (from > to) throw new BadRequestException('开始时间不得晚于结束时间');
+    const result = await this.adminService.getRoomTrend({
+      from_ms: from,
+      to_ms: to,
+      granularity: query.granularity ?? 'day',
+      teacher_id: query.teacherId
+    });
+    return result.data;
+  }
+
+  /**
+   * W5 出勤概览（P1a-7）：平均出勤率/签到轮次/未签人数；窗口缺省近 7 天。
+   */
+  @Get('attendance/overview')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async getAttendanceOverview(@Query() query: AttendanceQueryDto) {
+    const to = query.to ?? Date.now();
+    const from = query.from ?? to - 7 * 24 * 60 * 60 * 1000;
+    if (from > to) throw new BadRequestException('开始时间不得晚于结束时间');
+    const result = await this.adminService.getAttendanceOverview({
+      from_ms: from,
+      to_ms: to
+    });
+    return result.data;
+  }
+
+  /**
+   * O4 房间在线明细（P1a-10）：课堂在线（left_at IS NULL）按房间聚合，
+   * 仅返回有在线用户的房间；名单每房最多 50 人，人数按全量计。
+   */
+  @Get('live/online')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async listRoomOnline(@Query() query: AdminListQueryDto) {
+    const result = await this.adminService.listRoomOnline({
+      page: query.page ?? 1,
+      page_size: query.pageSize ?? 20,
+      keyword: query.keyword ?? ''
+    });
+    return { total: result.total ?? 0, items: result.items ?? [] };
   }
 
   @Delete('live/rooms/:roomId')
@@ -718,7 +969,9 @@ export class AdminHttpController {
       action: query.action ?? '',
       actor: query.actor ?? '',
       from_ms: query.from !== undefined ? String(query.from) : '',
-      to_ms: query.to !== undefined ? String(query.to) : ''
+      to_ms: query.to !== undefined ? String(query.to) : '',
+      target_type: query.targetType,
+      target_id: query.targetId
     });
     return {
       total: result.total ?? 0,
@@ -744,5 +997,164 @@ export class AdminHttpController {
         };
       })
     };
+  }
+
+  // ---------- 数据导出（P1a-1 导出基建；U11 首个调用方） ----------
+
+  /**
+   * 创建导出任务（admin-console P1a-1，§6.4 导出约束）。
+   * - module 白名单由 CreateExportDto 收口（当前仅 users；A6 审计导出 P2 扩展）。
+   * - 行数 ≤10,000 同步直出、>10,000 转异步（§8 验收临界），分流在 ExportAdminService。
+   * - 字段白名单（§6.4 U11）：id/用户名/邮箱/角色/状态/注册时间；用户导出仅超管（§2.2）。
+   * - 审计 admin.export_data：detail 记模块、条数与筛选条件快照。
+   */
+  @Post('exports')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async createExport(@Body() body: CreateExportDto, @Request() req: AdminRequestUser) {
+    const filters: UsersExportFiltersDto = body.filters ?? {};
+    const users = await this.adminService.listUsersForExport({ ...filters });
+    const headers = ['id', '用户名', '邮箱', '角色', '状态', '注册时间'];
+    const rows = users.map(u => [
+      u.id,
+      u.username,
+      u.email,
+      u.role === 1 ? '教师' : '学生',
+      u.status === 'banned' ? '已封禁' : '正常',
+      u.created_at
+    ]);
+    const result = await this.exportAdminService.createTask({
+      module: body.module,
+      filters: { ...filters },
+      createdBy: req.user.adminId,
+      headers,
+      rows
+    });
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_EXPORT_DATA,
+      targetType: 'export',
+      targetId: result.taskId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { module: body.module, count: rows.length, filters: { ...filters } }
+    });
+    return { taskId: result.taskId, async: result.async, rowCount: rows.length };
+  }
+
+  /** 导出任务列表（超管；running 供前端轮询、done 提供下载入口、expired 提示重新导出）。 */
+  @Get('exports')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async listExports() {
+    const items = await this.exportAdminService.listTasks();
+    return { items };
+  }
+
+  /**
+   * 导出文件下载（P1a-1）：@Res 手动接管响应，绕过全局 {code,msg,data} 拦截器直出 CSV 字节流。
+   * 过期/失败/未生成的语义错误由 ExportAdminService 抛出，仍走统一异常信封（404/503）。
+   */
+  @Get('exports/:id/download')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async downloadExport(@Param('id', ParseUUIDPipe) taskId: string, @Res() res: Response) {
+    const { fileName, absPath } = await this.exportAdminService.getDownloadFile(taskId);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+    const stream = createReadStream(absPath);
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+  }
+
+  // ---------- 教学资产下载/预览（P1a-12：M2 录像下载、M5 课件预览/下载） ----------
+
+  /** 统一文件流输出：attachment=下载、inline=预览；文件缺失语义错误由 service 抛 404 走异常信封 */
+  private streamAssetFile(
+    res: Response,
+    file: { absPath: string; fileName: string; contentType: string },
+    disposition: 'attachment' | 'inline'
+  ) {
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="${encodeURIComponent(file.fileName)}"`
+    );
+    const stream = createReadStream(file.absPath);
+    stream.on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
+  }
+
+  /** 资产下载/预览统一审计（admin.asset_download，同步 data-retention-policy.md） */
+  private auditAssetDownload(
+    req: AdminRequestUser,
+    assetType: 'recording' | 'courseware',
+    mode: 'download' | 'preview',
+    file: { fileName: string; bytes: number },
+    targetId: string
+  ) {
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_ASSET_DOWNLOAD,
+      targetType: assetType,
+      targetId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { assetType, mode, fileName: file.fileName, bytes: file.bytes }
+    });
+  }
+
+  /**
+   * M2 录像下载（role 1,2）：@Res 直出 mp4 字节流（绕过全局信封拦截器）。
+   * 仅流录制可下载；转码中/文件缺失由 service 返回明确 404 文案，不展示空链（§4.5 交互异常）。
+   * 审计在流式输出前发布（与网关 downloadRecording 同时点口径）。
+   */
+  @Get('live/recordings/:id/download')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async downloadRecording(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Request() req: AdminRequestUser,
+    @Res() res: Response
+  ) {
+    const file = await this.liveAdminService.getRecordingFile(id);
+    this.auditAssetDownload(req, 'recording', 'download', file, id);
+    this.streamAssetFile(res, file, 'attachment');
+  }
+
+  /**
+   * M5 课件预览（role 1,2）：inline 输出，浏览器内联渲染（PDF/图片）。
+   * 审计 mode=preview（预览同属资产访问，须留痕）。
+   */
+  @Get('live/coursewares/:id/preview')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async previewCourseware(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Request() req: AdminRequestUser,
+    @Res() res: Response
+  ) {
+    const file = await this.liveAdminService.getCoursewareFile(id);
+    this.auditAssetDownload(req, 'courseware', 'preview', file, id);
+    this.streamAssetFile(res, file, 'inline');
+  }
+
+  /**
+   * M5 课件下载（role 1,2）：attachment 输出。
+   * 审计在流式输出前发布，detail 记文件名与字节数。
+   */
+  @Get('live/coursewares/:id/download')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async downloadCourseware(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Request() req: AdminRequestUser,
+    @Res() res: Response
+  ) {
+    const file = await this.liveAdminService.getCoursewareFile(id);
+    this.auditAssetDownload(req, 'courseware', 'download', file, id);
+    this.streamAssetFile(res, file, 'attachment');
   }
 }

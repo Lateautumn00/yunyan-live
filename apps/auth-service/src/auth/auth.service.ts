@@ -21,6 +21,8 @@ interface MailServiceClient {
     email: string;
     code: string;
   }): Observable<{ code: string; msg: string; valid: boolean }>;
+  /** U7：发送验证码邮件（admin 后台触发的密码重置邮件复用此流程） */
+  sendCode(data: { email: string }): Observable<{ code: string; msg: string }>;
 }
 
 @Injectable()
@@ -96,6 +98,20 @@ export class AuthService implements OnModuleInit {
 
     // S6: 返回 guid 供网关吊销该用户全部会话
     return ok({ guid: user.id });
+  }
+
+  /**
+   * U7（admin-console P1a-8）：触发密码重置验证码邮件。
+   * 复用 mail-service SendCode（含 60s 冷却）——admin-service 不直发邮件；
+   * 邮箱未注册也返回成功（不向触发方泄露账号存在性，与自助流程一致）。
+   */
+  async sendResetEmail(email: string) {
+    try {
+      await firstValueFrom<{ code: string; msg: string }>(this.mailService.sendCode({ email }));
+    } catch {
+      // SMTP/Redis 故障按现有策略 log-and-continue（与网关 /mail/sendCode 一致），不抛给触发方
+    }
+    return ok({});
   }
 
   async changePassword(dto: ChangePasswordDto, userId: string) {

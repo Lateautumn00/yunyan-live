@@ -17,12 +17,15 @@ const page = ref(1);
 const pageSize = ref(50);
 const actionFilter = ref('');
 const actorFilter = ref('');
+/** A2：按目标过滤（类型下拉 + ID 精确输入，配合时间窗定位单个对象的审计轨迹） */
+const targetTypeFilter = ref('');
+const targetIdFilter = ref('');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 const defaultRange = (): [Date, Date] => [new Date(Date.now() - 7 * DAY_MS), new Date()];
 const range = ref<[Date, Date]>(defaultRange());
 
-/** 12 + 7 = 19 类审计动作（S12 原 12 类 + 批次 7 新增 7 类） */
+/** 审计动作选项：与 AUDIT_ACTIONS（packages/nest-shared/src/audit/constants.ts）同步 */
 const actionOptions = [
   { label: '全部', value: '' },
   // 批次 7 新增
@@ -32,7 +35,18 @@ const actionOptions = [
   { label: '解封用户', value: 'admin.unban_user' },
   { label: '角色变更', value: 'admin.role_change' },
   { label: '创建管理员', value: 'admin.admin_create' },
-  { label: '管理员状态变更', value: 'admin.status_change' },
+  { label: '管理员状态变更', value: 'admin.admin_status_change' },
+  { label: '删除管理员', value: 'admin.admin_delete' },
+  // P0 新增
+  { label: '修改自己的密码', value: 'admin.password_change' },
+  { label: '重置用户密码', value: 'admin.password_reset' },
+  { label: '强制下线', value: 'admin.force_offline' },
+  { label: '查看敏感字段', value: 'admin.view_sensitive' },
+  { label: '用户处置', value: 'admin.moderate_user' },
+  // P1a 新增
+  { label: '触发密码重置邮件', value: 'admin.user_reset_email_sent' },
+  { label: '导出数据', value: 'admin.export_data' },
+  { label: '资产下载/预览', value: 'admin.asset_download' },
   // 原有 S12
   { label: '用户登录成功', value: 'auth.login.ok' },
   { label: '用户登录失败', value: 'auth.login.failed' },
@@ -50,6 +64,18 @@ const actionOptions = [
   { label: '消息撤回', value: 'message.recall' }
 ];
 
+/** A2：目标类型选项（与审计 targetType 取值域一致） */
+const targetTypeOptions = [
+  { label: '全部', value: '' },
+  { label: '用户', value: 'user' },
+  { label: '管理员', value: 'admin' },
+  { label: '房间', value: 'room' },
+  { label: '录像', value: 'video' },
+  { label: '课件', value: 'courseware' },
+  { label: '导出任务', value: 'export' },
+  { label: '录制资产', value: 'recording' }
+];
+
 async function fetchLogs() {
   loading.value = true;
   try {
@@ -59,6 +85,8 @@ async function fetchLogs() {
       pageSize: pageSize.value,
       action: actionFilter.value || undefined,
       actor: actorFilter.value || undefined,
+      targetType: targetTypeFilter.value || undefined,
+      targetId: targetIdFilter.value || undefined,
       from: String(from.getTime()),
       to: String(to.getTime())
     });
@@ -125,6 +153,22 @@ onMounted(fetchLogs);
         placeholder="操作者（guid / username）"
         clearable
         style="width: 220px"
+        @keyup.enter="search"
+      />
+      <!-- A2：按目标过滤（类型 + ID，配合时间窗定位单个对象） -->
+      <el-select v-model="targetTypeFilter" placeholder="对象类型" clearable style="width: 160px">
+        <el-option
+          v-for="opt in targetTypeOptions"
+          :key="opt.value"
+          :label="opt.label"
+          :value="opt.value"
+        />
+      </el-select>
+      <el-input
+        v-model="targetIdFilter"
+        placeholder="对象 ID（精确）"
+        clearable
+        style="width: 240px"
         @keyup.enter="search"
       />
       <el-button type="primary" @click="search">查询</el-button>

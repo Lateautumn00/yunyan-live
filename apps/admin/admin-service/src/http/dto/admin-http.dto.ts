@@ -1,4 +1,8 @@
-import { Transform } from 'class-transformer';
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：admin HTTP 请求 DTO
+ * （校验/转换/白名单；whitelist + forbidNonWhitelisted 由 main.ts ValidationPipe 统一开启）。
+ */
+import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
   IsEmail,
@@ -11,7 +15,8 @@ import {
   Max,
   MaxLength,
   Min,
-  MinLength
+  MinLength,
+  ValidateNested
 } from 'class-validator';
 
 const emptyToUndefined = ({ value }: { value: unknown }): unknown =>
@@ -242,6 +247,92 @@ export class RoomScopedListQueryDto extends AdminListQueryDto {
   to?: number;
 }
 
+/** C5 观看时长汇总排序（P1a-3）：seconds=累计时长（默认）、sessions=次数 */
+export class WatchSummaryQueryDto extends AdminListQueryDto {
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['seconds', 'sessions'])
+  sort?: string;
+}
+
+/** C7 签到明细查询（P1a-4）：onlyMissing=1 仅返回应到未签行 */
+export class CheckinRecordsQueryDto extends AdminListQueryDto {
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['1'])
+  onlyMissing?: string;
+}
+
+/** C10 课堂统计查询（P1a-5）：窗口必填（大表强制时间窗），teacherId 可选 */
+export class RoomStatsQueryDto {
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  from?: number;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  to?: number;
+
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  teacherId?: string;
+}
+
+/** W5 出勤概览查询（P1a-7）：仅时间窗 */
+export class AttendanceQueryDto {
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  from?: number;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  to?: number;
+}
+
+/** W4 课堂趋势查询（P1a-7）：时间窗 + granularity 白名单 + 教师可选 */
+export class RoomTrendQueryDto extends AttendanceQueryDto {
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['day', 'week'])
+  granularity?: string;
+
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  teacherId?: string;
+}
+
+/** W2/U8 注册趋势查询（P1a-6）：granularity 白名单 day|week，窗口缺省近 7 天 */
+export class RegistrationTrendQueryDto {
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  from?: number;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  to?: number;
+
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['day', 'week'])
+  granularity?: string;
+}
+
 export class AuditLogQueryDto {
   @Transform(toNumberOrUndefined)
   @IsOptional()
@@ -277,4 +368,69 @@ export class AuditLogQueryDto {
   @IsOptional()
   @IsInt()
   to?: number;
+
+  /** A2：目标类型过滤（user/room/admin/...），定位具体对象的审计记录 */
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(50)
+  targetType?: string;
+
+  /** A2：目标 ID 精确过滤（配合 targetType 缩小到单个对象） */
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  targetId?: string;
+}
+
+/** U11 用户导出筛选（§6.4）：仅 DB 侧条件；online 为 Redis 派生态不进导出 */
+export class UsersExportFiltersDto {
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  keyword?: string;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsIn([1, 2])
+  role?: number;
+
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['active', 'banned'])
+  status?: string;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  createdFrom?: number;
+
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  createdTo?: number;
+
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  emailDomain?: string;
+}
+
+/**
+ * 导出创建（U11 统一入口）：模块 + 筛选快照，白名单在 service 收口。
+ * A6 审计导出（P2）落地后在此扩展 module 白名单。
+ */
+export class CreateExportDto {
+  @IsIn(['users'])
+  module: 'users';
+
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => UsersExportFiltersDto)
+  filters?: UsersExportFiltersDto;
 }

@@ -10,6 +10,12 @@ service AuthService {
   rpc UpdateUserName (UpdateUserNameRequest) returns (CommonResponse) {}
   rpc BatchGetUsers (BatchGetUsersRequest) returns (BatchGetUsersResponse) {}
   rpc SearchTeachers (SearchTeachersRequest) returns (SearchTeachersResponse) {}
+  // U7（admin-console P1a-8）：后台触发用户密码重置验证码邮件；auth-service 转调 mail-service SendCode
+  rpc SendResetEmail (SendResetEmailRequest) returns (CommonResponse) {}
+}
+
+message SendResetEmailRequest {
+  string email = 1;
 }
 
 message LoginRequest {

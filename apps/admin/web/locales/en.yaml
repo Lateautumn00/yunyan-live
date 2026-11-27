@@ -74,14 +74,17 @@ menus:
   adminUserMgmt: User Management
   adminUserList: User List
   adminUserBanned: Banned Users
+  adminUserDetail: User Detail
   adminLiveMgmt: Live Room Management
   adminLiveList: Live Room List
+  adminLiveDetail: Room Detail
   adminDashboard: Dashboard
   adminAudit: Audit Logs
   adminAuditLogs: Audit Log Viewer
   adminAdminsMgmt: Admin Accounts
   adminAdminsList: Admin List
   adminPermissions: Permissions
+  adminNotifications: Notification Matrix
   pureAccount: Account Settings
   pureForbidden: Forbidden
   pureTable: Table

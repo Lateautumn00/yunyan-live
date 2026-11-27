@@ -47,6 +47,26 @@ SET default_tablespace = '';
 SET default_table_access_method = heap;
 
 --
+-- Name: admin_export_tasks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.admin_export_tasks (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    module character varying(32) NOT NULL,
+    filters jsonb DEFAULT '{}'::jsonb NOT NULL,
+    status character varying(16) DEFAULT 'pending'::character varying NOT NULL,
+    row_count integer,
+    file_path text,
+    error text,
+    created_by character varying(64) NOT NULL,
+    created_at timestamp DEFAULT now() NOT NULL,
+    finished_at timestamp,
+    expires_at timestamp NOT NULL,
+    downloaded_at timestamp
+);
+
+
+--
 -- Name: admins; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -395,6 +415,14 @@ ALTER TABLE ONLY public.live_rooms
 
 
 --
+-- Name: admin_export_tasks admin_export_tasks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.admin_export_tasks
+    ADD CONSTRAINT admin_export_tasks_pkey PRIMARY KEY (id);
+
+
+--
 -- Name: admins admins_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -525,6 +553,20 @@ CREATE INDEX "IDX_checkin_sessions_room_started" ON public.checkin_sessions USIN
 --
 
 CREATE UNIQUE INDEX "UQ_checkin_records_session_user" ON public.checkin_records USING btree ("sessionId", "userId");
+
+
+--
+-- Name: idx_admin_export_tasks_actor; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_admin_export_tasks_actor ON public.admin_export_tasks USING btree (created_by, created_at DESC);
+
+
+--
+-- Name: idx_admin_export_tasks_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_admin_export_tasks_created ON public.admin_export_tasks USING btree (created_at DESC, id DESC);
 
 
 --

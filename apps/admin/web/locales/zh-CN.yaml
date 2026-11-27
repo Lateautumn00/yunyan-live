@@ -74,14 +74,17 @@ menus:
   adminUserMgmt: 用户管理
   adminUserList: 用户列表
   adminUserBanned: 已封禁用户
+  adminUserDetail: 用户详情
   adminLiveMgmt: 直播间管理
   adminLiveList: 直播间列表
+  adminLiveDetail: 课堂详情
   adminDashboard: 数据看板
   adminAudit: 审计日志
   adminAuditLogs: 审计日志查看
   adminAdminsMgmt: 管理员管理
   adminAdminsList: 管理员列表
   adminPermissions: 权限说明
+  adminNotifications: 通知矩阵
   pureAccount: 账号设置
   pureForbidden: 无访问权限
   pureTable: 表格

@@ -74,4 +74,14 @@ export class AuthController {
     this.logger.log(`gRPC SearchTeachers: ${data.keyword}`);
     return this.authService.searchTeachers(data.keyword);
   }
+
+  /**
+   * U7（admin-console P1a-8）：后台触发用户密码重置验证码邮件。
+   * auth-service 转调 mail-service SendCode（复用验证码邮件流程，admin-service 不直发邮件）。
+   */
+  @GrpcMethod('AuthService', 'SendResetEmail')
+  async sendResetEmail(data: { email: string }) {
+    this.logger.log(`gRPC SendResetEmail: ${data.email}`);
+    return this.authService.sendResetEmail(data.email);
+  }
 }

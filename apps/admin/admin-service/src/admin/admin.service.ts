@@ -1,3 +1,7 @@
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：admin 管理面服务门面
+ * （聚合各子服务：admins/users/live/dashboard/audit/export，信封类型在此收口）。
+ */
 import { Injectable } from '@nestjs/common';
 import { status } from '@grpc/grpc-js';
 import { grpcError, ok } from '@yunyan-live/nest-shared';
@@ -5,9 +9,16 @@ import { AdminsService } from './admins.service';
 import { UsersAdminService } from '../users-admin/users-admin.service';
 import {
   LiveAdminService,
+  type CheckinRecordRow,
+  type CheckinSessionRow,
   type CoursewareRow,
   type LiveRoomRow,
-  type RecordingRow
+  type ParticipantRow,
+  type RecordingRow,
+  type RoomOnlineRow,
+  type RoomStatsData,
+  type WatchRecordRow,
+  type WatchSummaryRow
 } from '../live-admin/live-admin.service';
 import {
   DashboardAdminService,
@@ -67,6 +78,28 @@ export interface UserGetResult {
   data: UserItem;
 }
 
+/** U2 用户详情聚合数据（P1a-2） */
+export interface UserSummaryData {
+  /** 名下未删除直播间数（教师开课数） */
+  roomCount: number;
+  /** 观看场次（user_watch_times 行数） */
+  watchSessions: number;
+  /** 累计观看秒数（§7.3：Σ(left_at - joined_at)，未离开计至 now） */
+  watchSeconds: number;
+  /** 当前是否在课堂中（存在 left_at IS NULL 行） */
+  classroomOnline: boolean;
+  /** 签到总次数 */
+  checkinCount: number;
+  /** 其中补签次数（method = 2） */
+  checkinMakeupCount: number;
+}
+
+export interface UserSummaryResult {
+  code: string;
+  msg: string;
+  data: UserSummaryData;
+}
+
 export interface UserListResult {
   code: string;
   msg: string;
@@ -108,6 +141,96 @@ export interface CoursewareListResult {
   msg: string;
   total: number;
   items: CoursewareRow[];
+}
+
+/** C3 参与人列表信封（P1a-3） */
+export interface ParticipantListResult {
+  code: string;
+  msg: string;
+  total: number;
+  items: ParticipantRow[];
+}
+
+/** C4 进出房记录信封（P1a-3） */
+export interface WatchRecordListResult {
+  code: string;
+  msg: string;
+  total: number;
+  items: WatchRecordRow[];
+}
+
+/** C5 观看时长汇总信封（P1a-3） */
+export interface WatchSummaryListResult {
+  code: string;
+  msg: string;
+  total: number;
+  items: WatchSummaryRow[];
+}
+
+/** C6 签到轮次信封（P1a-4）：轮次数量按房间规模，不分页 */
+export interface CheckinSessionListResult {
+  code: string;
+  msg: string;
+  items: CheckinSessionRow[];
+}
+
+/** C7 签到明细信封（P1a-4） */
+export interface CheckinRecordListResult {
+  code: string;
+  msg: string;
+  total: number;
+  items: CheckinRecordRow[];
+}
+
+/** C10 课堂统计信封（P1a-5） */
+export interface RoomStatsResult {
+  code: string;
+  msg: string;
+  data: RoomStatsData;
+}
+
+/** W2/U8 注册趋势信封（P1a-6） */
+export interface RegistrationTrendResult {
+  code: string;
+  msg: string;
+  data: {
+    points: { bucket: string; total: number; teachers: number; students: number }[];
+    roleDist: { teachers: number; students: number };
+  };
+}
+
+/** W4 课堂趋势信封（P1a-7） */
+export interface RoomTrendResult {
+  code: string;
+  msg: string;
+  data: {
+    points: {
+      bucket: string;
+      startedRooms: number;
+      avgDurationMinutes: number | null;
+      avgOnline: number;
+    }[];
+  };
+}
+
+/** W5 出勤概览信封（P1a-7） */
+export interface AttendanceOverviewResult {
+  code: string;
+  msg: string;
+  data: {
+    avgAttendanceRate: number | null;
+    sessionCount: number;
+    zeroDenominator: number;
+    unsignedCount: number;
+  };
+}
+
+/** O4 房间在线明细信封（P1a-10） */
+export interface RoomOnlineListResult {
+  code: string;
+  msg: string;
+  total: number;
+  items: RoomOnlineRow[];
 }
 
 export interface DashboardStatsResult {
@@ -339,10 +462,87 @@ export class AdminService {
     }) as unknown as UserListResult;
   }
 
+  /** U11 导出取数（admin-console P1a-1）：按筛选返回全量用户（不分页，白名单/脱敏由 controller 裁决）。 */
+  async listUsersForExport(filters: {
+    keyword?: string;
+    role?: number;
+    status?: string;
+    createdFrom?: number;
+    createdTo?: number;
+    emailDomain?: string;
+  }): Promise<UserItem[]> {
+    const users = await this.usersAdminService.listForExport(filters);
+    return users.map(u => this.toUserItem(u));
+  }
+
+  /** W2/U8 注册趋势（P1a-6，同一查询）：日/周分桶 + 窗口内角色分布 */
+  async registrationTrend(data: {
+    from_ms: number;
+    to_ms: number;
+    granularity: string;
+  }): Promise<RegistrationTrendResult> {
+    const result = await this.usersAdminService.registrationTrend({
+      fromMs: data.from_ms,
+      toMs: data.to_ms,
+      granularity: data.granularity === 'week' ? 'week' : 'day'
+    });
+    return ok(result) as unknown as RegistrationTrendResult;
+  }
+
+  /** W4 课堂趋势（P1a-7）：分桶开播数/平均时长/平均在线，granularity 白名单在 service 收口 */
+  async getRoomTrend(data: {
+    from_ms: number;
+    to_ms: number;
+    granularity: string;
+    teacher_id?: string;
+  }): Promise<RoomTrendResult> {
+    const result = await this.liveAdminService.getRoomTrend({
+      fromMs: data.from_ms,
+      toMs: data.to_ms,
+      granularity: data.granularity === 'week' ? 'week' : 'day',
+      teacherId: data.teacher_id || undefined
+    });
+    return ok(result) as unknown as RoomTrendResult;
+  }
+
+  /** W5 出勤概览（P1a-7）：平均出勤率/轮次/未签人数 */
+  async getAttendanceOverview(data: {
+    from_ms: number;
+    to_ms: number;
+  }): Promise<AttendanceOverviewResult> {
+    const result = await this.liveAdminService.getAttendanceOverview({
+      fromMs: data.from_ms,
+      toMs: data.to_ms
+    });
+    return ok(result) as unknown as AttendanceOverviewResult;
+  }
+
+  /** O4 房间在线明细（P1a-10）：课堂在线（left_at IS NULL）按房间聚合 */
+  async listRoomOnline(data: {
+    page: number;
+    page_size: number;
+    keyword: string;
+  }): Promise<RoomOnlineListResult> {
+    const { total, items } = await this.liveAdminService.listRoomOnline({
+      page: data.page || 1,
+      pageSize: data.page_size || 20,
+      keyword: data.keyword || undefined
+    });
+    return ok({ total, items }) as unknown as RoomOnlineListResult;
+  }
+
   async getUser(data: { user_id: string }): Promise<UserGetResult> {
     const user = await this.usersAdminService.findById(data.user_id);
     if (!user) throw grpcError(status.NOT_FOUND, 'user not found');
     return ok({ data: this.toUserItem(user) }) as unknown as UserGetResult;
+  }
+
+  /** U2 用户详情聚合（P1a-2）：先验用户存在（404），再取房间/观看/签到汇总。 */
+  async getUserSummary(data: { user_id: string }): Promise<UserSummaryResult> {
+    const user = await this.usersAdminService.findById(data.user_id);
+    if (!user) throw grpcError(status.NOT_FOUND, 'user not found');
+    const summary = await this.usersAdminService.getUserSummary(data.user_id);
+    return ok({ data: summary }) as unknown as UserSummaryResult;
   }
 
   async banUser(data: { user_id: string; reason: string }, actorId: string): Promise<CommonResult> {
@@ -444,6 +644,90 @@ export class AdminService {
     return ok({ total, items }) as unknown as CoursewareListResult;
   }
 
+  /** C3 参与人页签（P1a-3） */
+  async listRoomParticipants(data: {
+    room_id: string;
+    page: number;
+    page_size: number;
+    keyword: string;
+  }): Promise<ParticipantListResult> {
+    const { total, items } = await this.liveAdminService.listParticipants(data.room_id, {
+      page: data.page || 1,
+      pageSize: data.page_size || 20,
+      keyword: data.keyword || undefined
+    });
+    return ok({ total, items }) as unknown as ParticipantListResult;
+  }
+
+  /** C4 进出房记录页签（P1a-3） */
+  async listRoomWatchRecords(data: {
+    room_id: string;
+    page: number;
+    page_size: number;
+    keyword: string;
+    from_ms?: number;
+    to_ms?: number;
+  }): Promise<WatchRecordListResult> {
+    const { total, items } = await this.liveAdminService.listWatchRecords(data.room_id, {
+      page: data.page || 1,
+      pageSize: data.page_size || 20,
+      keyword: data.keyword || undefined,
+      fromMs: data.from_ms,
+      toMs: data.to_ms
+    });
+    return ok({ total, items }) as unknown as WatchRecordListResult;
+  }
+
+  /** C5 观看时长汇总页签（P1a-3）；sort 白名单在 service 收口 */
+  async listRoomWatchSummary(data: {
+    room_id: string;
+    page: number;
+    page_size: number;
+    sort: string;
+  }): Promise<WatchSummaryListResult> {
+    const { total, items } = await this.liveAdminService.listWatchSummary(data.room_id, {
+      page: data.page || 1,
+      pageSize: data.page_size || 20,
+      sort: data.sort
+    });
+    return ok({ total, items }) as unknown as WatchSummaryListResult;
+  }
+
+  /** C6 签到轮次页签（P1a-4）：轮次全量（房间规模，不分页） */
+  async listRoomCheckinSessions(data: { room_id: string }): Promise<CheckinSessionListResult> {
+    const items = await this.liveAdminService.listCheckinSessions(data.room_id);
+    return ok({ items }) as unknown as CheckinSessionListResult;
+  }
+
+  /** C7 签到明细页签（P1a-4）：按轮次分页，onlyMissing=仅未签 */
+  async listRoomCheckinRecords(data: {
+    session_id: string;
+    page: number;
+    page_size: number;
+    only_missing: boolean;
+  }): Promise<CheckinRecordListResult> {
+    const { total, items } = await this.liveAdminService.listCheckinRecords(data.session_id, {
+      page: data.page || 1,
+      pageSize: data.page_size || 20,
+      onlyMissing: data.only_missing
+    });
+    return ok({ total, items }) as unknown as CheckinRecordListResult;
+  }
+
+  /** C10 课堂统计（P1a-5）：窗口 + 可选教师筛选 */
+  async getRoomStats(data: {
+    from_ms: number;
+    to_ms: number;
+    teacher_id?: string;
+  }): Promise<RoomStatsResult> {
+    const stats = await this.liveAdminService.getRoomStats({
+      fromMs: data.from_ms,
+      toMs: data.to_ms,
+      teacherId: data.teacher_id || undefined
+    });
+    return ok({ data: stats }) as unknown as RoomStatsResult;
+  }
+
   async getDashboardStats(): Promise<DashboardStatsResult> {
     const data = await this.dashboardAdminService.stats();
     return ok({ data }) as unknown as DashboardStatsResult;
@@ -456,6 +740,9 @@ export class AdminService {
     actor: string;
     from_ms: string;
     to_ms: string;
+    /** A2：按目标类型/ID 过滤 */
+    target_type?: string;
+    target_id?: string;
   }): Promise<AuditLogListResult> {
     const { total, items } = await this.auditAdminService.list({
       page: data.page || 1,
@@ -463,7 +750,9 @@ export class AdminService {
       action: data.action || undefined,
       actor: data.actor || undefined,
       fromMs: data.from_ms || undefined,
-      toMs: data.to_ms || undefined
+      toMs: data.to_ms || undefined,
+      targetType: data.target_type || undefined,
+      targetId: data.target_id || undefined
     });
     return ok({ total, items }) as unknown as AuditLogListResult;
   }

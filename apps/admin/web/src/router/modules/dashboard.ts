@@ -29,6 +29,15 @@ export default {
         title: $t('menus.adminPermissions'),
         showLink: true
       }
+    },
+    {
+      path: '/admin/dashboard/notifications',
+      name: 'AdminNotifications',
+      component: () => import('@/views/admin/notifications/index.vue'),
+      meta: {
+        title: $t('menus.adminNotifications'),
+        showLink: true
+      }
     }
   ]
 } satisfies RouteConfigsTable;

@@ -1,3 +1,7 @@
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：users 表管理面服务
+ * （注册列表/封禁/角色复核/导出取数；批次 7 + admin-console P0/P1a）。
+ */
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -94,6 +98,21 @@ export class UsersAdminService {
     return { total, items, nextCursor: null };
   }
 
+  /** U11 导出取数（admin-console P1a-1）：按筛选返回全量匹配用户（不分页；online 为 Redis 派生态不参与导出）。 */
+  async listForExport(query: {
+    keyword?: string;
+    role?: number;
+    status?: string;
+    createdFrom?: number;
+    createdTo?: number;
+    emailDomain?: string;
+  }): Promise<User[]> {
+    const qb = this.repo.createQueryBuilder('u');
+    this.applyUserFilters(qb, query);
+    qb.orderBy('u.created_at', 'DESC').addOrderBy('u.id', 'DESC');
+    return qb.getMany();
+  }
+
   /** list / countFiltered 共用的过滤下推（不含分页、cursor 与 online——后者语义在调用方拼装）。 */
   private applyUserFilters(
     qb: ReturnType<Repository<User>['createQueryBuilder']>,
@@ -156,6 +175,54 @@ export class UsersAdminService {
     return this.repo.findOne({ where: { id } });
   }
 
+  /**
+   * U2 用户详情聚合（admin-console P1a-2）：名下房间数 / 观看汇总 / 签到汇总。
+   * 跨 live_rooms、user_watch_times、checkin_records 三表只读直查（同库读模型）；
+   * 观看时长口径 §7.3：Σ(left_at - joined_at)，未离开行计至 now。
+   * 会话在线状态是 Redis 语义，由 controller 层单独取，不在此查询。
+   */
+  async getUserSummary(userId: string): Promise<{
+    roomCount: number;
+    watchSessions: number;
+    watchSeconds: number;
+    classroomOnline: boolean;
+    checkinCount: number;
+    checkinMakeupCount: number;
+  }> {
+    const mgr = this.repo.manager;
+    const [roomRows, watchRows, checkinRows] = await Promise.all([
+      mgr.query(
+        `SELECT COUNT(*)::int AS n FROM live_rooms
+         WHERE "liveUserId" = $1 AND "deletedAt" IS NULL`,
+        [userId]
+      ),
+      mgr.query(
+        `SELECT COUNT(*)::int AS sessions,
+                COALESCE(SUM(EXTRACT(EPOCH FROM (COALESCE(w.left_at, now()) - w.joined_at)))::int, 0) AS seconds,
+                COALESCE(BOOL_OR(w.left_at IS NULL), false) AS classroom
+         FROM user_watch_times w WHERE w.user_id = $1`,
+        [userId]
+      ),
+      mgr.query(
+        `SELECT COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE c.method = 2)::int AS makeup
+         FROM checkin_records c WHERE c."userId" = $1`,
+        [userId]
+      )
+    ]);
+    const room = (roomRows as { n: number }[])[0];
+    const watch = (watchRows as { sessions: number; seconds: number; classroom: boolean }[])[0];
+    const checkin = (checkinRows as { total: number; makeup: number }[])[0];
+    return {
+      roomCount: Number(room?.n ?? 0),
+      watchSessions: Number(watch?.sessions ?? 0),
+      watchSeconds: Number(watch?.seconds ?? 0),
+      classroomOnline: Boolean(watch?.classroom),
+      checkinCount: Number(checkin?.total ?? 0),
+      checkinMakeupCount: Number(checkin?.makeup ?? 0)
+    };
+  }
+
   async banUser(userId: string, bannedBy: string): Promise<void> {
     await this.repo
       .createQueryBuilder()
@@ -195,5 +262,55 @@ export class UsersAdminService {
     const user = await this.repo.findOne({ where: { email } });
     if (user && user.bannedAt) return user;
     return null;
+  }
+
+  /**
+   * W2/U8 注册趋势（admin-console P1a-6，两者同一查询）：窗口内按日/周分桶的新增与角色构成。
+   * - granularity：day（默认）| week，白名单在调用层收口。
+   * - 角色分布 = 窗口内全量（不分桶）按 role 计数，供饼图展示。
+   * - 分桶零值补齐由前端做（后端只返回有数据的桶，SQL 保持简单）。
+   */
+  async registrationTrend(query: {
+    fromMs: number;
+    toMs: number;
+    granularity: 'day' | 'week';
+  }): Promise<{
+    points: { bucket: string; total: number; teachers: number; students: number }[];
+    roleDist: { teachers: number; students: number };
+  }> {
+    const unit = query.granularity === 'week' ? 'week' : 'day';
+    const [bucketRows, roleRows] = await Promise.all([
+      this.repo.manager.query(
+        `SELECT to_char(date_trunc($2, created_at), 'YYYY-MM-DD') AS bucket,
+                COUNT(*)::int AS total,
+                COUNT(*) FILTER (WHERE role = 1)::int AS teachers,
+                COUNT(*) FILTER (WHERE role = 2)::int AS students
+         FROM users
+         WHERE created_at >= $1 AND created_at < $3
+         GROUP BY 1 ORDER BY 1`,
+        [new Date(query.fromMs), unit, new Date(query.toMs)]
+      ),
+      this.repo.manager.query(
+        `SELECT COUNT(*) FILTER (WHERE role = 1)::int AS teachers,
+                COUNT(*) FILTER (WHERE role = 2)::int AS students
+         FROM users
+         WHERE created_at >= $1 AND created_at < $2`,
+        [new Date(query.fromMs), new Date(query.toMs)]
+      )
+    ]);
+    const points = (bucketRows as Record<string, unknown>[]).map(row => ({
+      bucket: String(row.bucket ?? ''),
+      total: Number(row.total ?? 0),
+      teachers: Number(row.teachers ?? 0),
+      students: Number(row.students ?? 0)
+    }));
+    const role = (roleRows as { teachers: number; students: number }[])[0];
+    return {
+      points,
+      roleDist: {
+        teachers: Number(role?.teachers ?? 0),
+        students: Number(role?.students ?? 0)
+      }
+    };
   }
 }

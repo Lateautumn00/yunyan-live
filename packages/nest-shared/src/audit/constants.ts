@@ -35,7 +35,8 @@ export const AUDIT_ACTIONS = {
   ADMIN_VIEW_SENSITIVE: 'admin.view_sensitive',
   ADMIN_USER_RESET_EMAIL_SENT: 'admin.user_reset_email_sent',
   ADMIN_EXPORT_DATA: 'admin.export_data',
-  ADMIN_MODERATE_USER: 'admin.moderate_user'
+  ADMIN_MODERATE_USER: 'admin.moderate_user',
+  ADMIN_ASSET_DOWNLOAD: 'admin.asset_download'
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];

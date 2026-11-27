@@ -1,6 +1,10 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
-import { useRoute } from 'vue-router';
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：用户列表页
+ * （筛选/封禁/解封/角色/强制下线 + U2 详情下钻入口）。
+ */
+import { ref, onMounted, onUnmounted, computed } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   listUsers,
@@ -8,13 +12,19 @@ import {
   unbanUser,
   setUserRole,
   forceOffline,
-  type UserItem
+  createExport,
+  listExports,
+  downloadExport,
+  type UserItem,
+  type ExportTask
 } from '@/api/admin';
 import { useUserStoreHook } from '@/store/modules/user';
+import RegistrationTrend from '@/components/RegistrationTrend/index.vue';
 
 defineOptions({ name: 'AdminUserList' });
 
 const route = useRoute();
+const router = useRouter();
 const userStore = useUserStoreHook();
 const isSuperAdmin = computed(() => userStore.roles.includes('admin'));
 
@@ -145,6 +155,82 @@ function roleLabel(role: number) {
   return role === 1 ? '教师' : '学生';
 }
 
+/** U2 详情下钻 */
+function gotoDetail(user: UserItem) {
+  router.push(`/admin/users/detail/${user.id}`);
+}
+
+/** U8 注册趋势下钻对话框（与工作台 W2 共用组件与查询） */
+const trendVisible = ref(false);
+
+// ---------- U11 导出（P1a-9） ----------
+const exportVisible = ref(false);
+const exportLoading = ref(false);
+const exportTasks = ref<ExportTask[]>([]);
+let exportPollTimer: ReturnType<typeof setTimeout> | null = null;
+
+function exportStatusText(status: string) {
+  const map: Record<string, string> = {
+    running: '生成中',
+    done: '可下载',
+    failed: '失败',
+    expired: '已过期'
+  };
+  return map[status] ?? status;
+}
+
+async function fetchExportTasks() {
+  exportLoading.value = true;
+  try {
+    const res = await listExports();
+    exportTasks.value = res.items ?? [];
+    // 有 running 任务 → 3s 后轮询（异步 >10,000 行场景）
+    if (exportTasks.value.some(t => t.status === 'running')) {
+      exportPollTimer = setTimeout(() => void fetchExportTasks(), 3000);
+    }
+  } catch (e: any) {
+    ElMessage.error(e?.message || '加载导出任务失败');
+  } finally {
+    exportLoading.value = false;
+  }
+}
+
+/** 按当前筛选创建导出任务（同步直出或转异步），打开任务面板 */
+async function handleExport() {
+  try {
+    await createExport({
+      keyword: keyword.value.trim() || undefined,
+      role: roleFilter.value,
+      status: statusFilter.value || undefined,
+      createdFrom: dateRange.value?.[0],
+      createdTo: dateRange.value?.[1],
+      emailDomain: emailDomain.value.trim() || undefined
+    });
+    ElMessage.success('导出任务已创建');
+    exportVisible.value = true;
+    await fetchExportTasks();
+  } catch (e: any) {
+    ElMessage.error(e?.message || '创建导出任务失败');
+  }
+}
+
+/** 下载完成的导出文件（blob 触发浏览器保存） */
+async function handleDownload(task: ExportTask) {
+  try {
+    const blob = await downloadExport(task.id);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `users-export-${task.id}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success('已开始下载');
+    await fetchExportTasks();
+  } catch (e: any) {
+    ElMessage.error(e?.message || '下载失败（任务可能已过期）');
+  }
+}
+
 function roleColor(role: number) {
   return role === 1 ? 'warning' : 'info';
 }
@@ -157,6 +243,10 @@ onMounted(() => {
     dateRange.value = [start.getTime(), Date.now()];
   }
   fetchUsers();
+});
+
+onUnmounted(() => {
+  if (exportPollTimer) clearTimeout(exportPollTimer);
 });
 </script>
 
@@ -201,6 +291,10 @@ onMounted(() => {
       <el-button type="primary" @click="handleSearch"> 搜索 </el-button>
       <el-button @click="handleReset"> 重置 </el-button>
       <el-button @click="fetchUsers"> 刷新 </el-button>
+      <!-- U8 注册趋势下钻（P1a-6）：与 W2 同一查询，仅展示层级不同 -->
+      <el-button @click="trendVisible = true"> 注册趋势 </el-button>
+      <!-- U11 导出（P1a-9）：仅超管，按当前筛选导出（后端白名单+审计） -->
+      <el-button v-if="isSuperAdmin" type="success" @click="handleExport"> 导出 CSV </el-button>
     </div>
 
     <!-- 用户表格 -->
@@ -232,6 +326,14 @@ onMounted(() => {
         </template>
       </el-table-column>
       <el-table-column prop="createdAt" label="注册时间" width="180" />
+      <!-- U2 详情入口：详情接口 role 1/2 均可访问，故独立于仅超管的操作列 -->
+      <el-table-column label="详情" width="80">
+        <template #default="{ row }">
+          <el-button size="small" type="primary" link @click="gotoDetail(row as UserItem)">
+            详情
+          </el-button>
+        </template>
+      </el-table-column>
       <el-table-column v-if="isSuperAdmin" label="操作" width="270">
         <template #default="{ row }">
           <template v-if="row.status !== 'banned'">
@@ -281,6 +383,65 @@ onMounted(() => {
       @current-change="handlePageChange"
       @size-change="handlePageChange"
     />
+
+    <!-- U8 注册趋势下钻（P1a-6）：与工作台 W2 同一查询 -->
+    <el-dialog v-model="trendVisible" title="注册趋势（U8）" width="860" destroy-on-close>
+      <RegistrationTrend />
+    </el-dialog>
+
+    <!-- U11 导出任务（P1a-9）：>10,000 行转异步，轮询到 done 给下载 -->
+    <el-dialog v-model="exportVisible" title="导出任务" width="720">
+      <el-table v-loading="exportLoading" :data="exportTasks" stripe border>
+        <el-table-column prop="module" label="模块" width="90" />
+        <el-table-column label="状态" width="100">
+          <template #default="{ row }">
+            <el-tag
+              :type="
+                row.status === 'done'
+                  ? 'success'
+                  : row.status === 'running'
+                    ? 'warning'
+                    : row.status === 'expired'
+                      ? 'info'
+                      : 'danger'
+              "
+              size="small"
+            >
+              {{ exportStatusText(row.status) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="行数" width="90">
+          <template #default="{ row }">{{ row.rowCount ?? '—' }}</template>
+        </el-table-column>
+        <el-table-column label="创建时间" width="170">
+          <template #default="{ row }">{{ row.createdAt }}</template>
+        </el-table-column>
+        <el-table-column label="有效期至" width="170">
+          <template #default="{ row }">{{ row.expiresAt }}</template>
+        </el-table-column>
+        <el-table-column label="操作" width="100">
+          <template #default="{ row }">
+            <el-button
+              v-if="row.status === 'done'"
+              size="small"
+              type="primary"
+              link
+              @click="handleDownload(row as ExportTask)"
+            >
+              下载
+            </el-button>
+            <span v-else-if="row.status === 'failed'" class="readonly">
+              {{ row.error || '生成失败' }}
+            </span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="exportVisible = false">关闭</el-button>
+        <el-button type="primary" @click="fetchExportTasks">刷新</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -294,5 +455,10 @@ onMounted(() => {
   gap: 12px;
   margin-bottom: 16px;
   flex-wrap: wrap;
+}
+
+.readonly {
+  color: #909399;
+  font-size: 12px;
 }
 </style>

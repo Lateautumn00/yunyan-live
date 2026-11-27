@@ -65,6 +65,7 @@
 | `admin.user_reset_email_sent` | 触发用户密码重置邮件成功后（P1，U7）                            | adminId            | —（target=user）                                    |
 | `admin.export_data`           | 导出任务创建/下载成功后（P1+，U11/A6/C13）                      | adminId            | `module`, `rows`, `filters`                         |
 | `admin.moderate_user`         | 后台禁言/踢出成功后（P2，I4 启用时）                            | adminId            | `kind`, `reason`（target=user）                     |
+| `admin.asset_download`        | 录像/课件下载或预览成功后（P1，M2/M5）                          | adminId            | `assetType`, `mode`, `fileName`, `bytes`            |
 
 - **降级留痕（拍板）**：板书导出（F6.1 `exportBoard`）是纯客户端导出，无服务端端点，
   **不可审计**——经拍板不为打点新增端点，该记录点以此文档降级说明收口。

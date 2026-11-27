@@ -20,6 +20,9 @@ export interface ListAuditLogsQuery {
   actor?: string;
   fromMs?: string;
   toMs?: string;
+  /** A2：按目标类型/ID 过滤（定位具体对象的审计记录） */
+  targetType?: string;
+  targetId?: string;
 }
 
 export interface AuditLogRow {
@@ -60,6 +63,8 @@ export class AuditAdminService {
     const where: string[] = ['occurred_at >= $1', 'occurred_at < $2'];
     if (query.action) where.push(`action = ${add(query.action)}`);
     if (query.actor) where.push(`actor ILIKE ${add(`%${query.actor}%`)}`);
+    if (query.targetType) where.push(`target_type = ${add(query.targetType)}`);
+    if (query.targetId) where.push(`target_id = ${add(query.targetId)}`);
     const whereSql = `WHERE ${where.join(' AND ')}`;
 
     const countSql = `SELECT COUNT(*)::int AS total FROM audit_logs ${whereSql}`;

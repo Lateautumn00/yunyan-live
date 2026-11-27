@@ -1,7 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import { PassThrough } from 'node:stream';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { BadRequestException, HttpException, UnauthorizedException } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  NotFoundException,
+  UnauthorizedException
+} from '@nestjs/common';
 import { status } from '@grpc/grpc-js';
 import { AdminJwtStrategy } from '@yunyan-live/nest-shared';
 import {
@@ -391,7 +397,9 @@ describe('录像删除 id 条件校验', () => {
       {} as never,
       {} as never,
       {} as never,
-      { publish: vi.fn() } as never
+      {} as never,
+      { publish: vi.fn() } as never,
+      {} as never
     );
   }
 
@@ -421,5 +429,147 @@ describe('录像删除 id 条件校验', () => {
 
     await controller.deleteRecordings({ by: 'room', ids: ['room-1'] } as never, req as never);
     expect(deleteVideosByRoomIds).toHaveBeenCalledWith(['room-1']);
+  });
+});
+
+describe('教学资产下载/预览端点（P1a-12 M2/M5）', () => {
+  function buildAssetController(live: Record<string, unknown>) {
+    const audit = { publish: vi.fn() };
+    const controllerPromise = import('./admin-http.controller').then(
+      ({ AdminHttpController }) =>
+        new AdminHttpController(
+          {} as never,
+          live as never,
+          {} as never,
+          {} as never,
+          {} as never,
+          {} as never,
+          {} as never,
+          audit as never,
+          {} as never
+        )
+    );
+    return { controllerPromise, audit };
+  }
+
+  const req = { user: { adminId: 'a1' }, requestId: 'r1', ip: '1.1.1.1' };
+
+  function mockRes() {
+    const headers: Record<string, string> = {};
+    // PassThrough 兼容 stream.pipe 的 writable 契约（on/once/write/end），另挂 setHeader 断言头
+    const stream = new PassThrough();
+    const setHeader = vi.fn((k: string, v: string) => {
+      headers[k] = v;
+    });
+    const res = Object.assign(stream, { setHeader }) as unknown as Response;
+    return { res, headers, setHeader };
+  }
+
+  it('录像下载：先发 admin.asset_download 审计（detail 含 assetType/mode/fileName/bytes）再接管响应', async () => {
+    const file = {
+      absPath: '/tmp/x.mp4',
+      fileName: 'REC-1.mp4',
+      contentType: 'video/mp4',
+      bytes: 42
+    };
+    const getRecordingFile = vi.fn().mockResolvedValue(file);
+    const { controllerPromise, audit } = buildAssetController({ getRecordingFile });
+    const controller = await controllerPromise;
+    const { res, setHeader } = mockRes();
+
+    await controller.downloadRecording(
+      '11111111-1111-1111-1111-111111111111',
+      req as never,
+      res as never
+    );
+
+    expect(getRecordingFile).toHaveBeenCalledWith('11111111-1111-1111-1111-111111111111');
+    expect(audit.publish).toHaveBeenCalledTimes(1);
+    expect(audit.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actor: 'a1',
+        action: 'admin.asset_download',
+        targetType: 'recording',
+        targetId: '11111111-1111-1111-1111-111111111111',
+        detail: { assetType: 'recording', mode: 'download', fileName: 'REC-1.mp4', bytes: 42 }
+      })
+    );
+    expect(setHeader).toHaveBeenCalledWith(
+      'Content-Disposition',
+      expect.stringContaining('attachment')
+    );
+    // 审计先于流式输出（解析成功才打点；404 不打点）
+    expect(audit.publish.mock.invocationCallOrder[0]).toBeLessThan(
+      setHeader.mock.invocationCallOrder[0]!
+    );
+  });
+
+  it('录像文件缺失（service 抛 404）→ 异常传播且不发审计（不展示空链/不虚记下载）', async () => {
+    const getRecordingFile = vi.fn().mockRejectedValue(new NotFoundException('录像文件不存在'));
+    const { controllerPromise, audit } = buildAssetController({ getRecordingFile });
+    const controller = await controllerPromise;
+    const { res, setHeader } = mockRes();
+
+    const err = await controller
+      .downloadRecording('11111111-1111-1111-1111-111111111111', req as never, res as never)
+      .catch(e => e);
+    expect(err).toBeInstanceOf(NotFoundException);
+    expect(err.message).toContain('不存在');
+    expect(audit.publish).not.toHaveBeenCalled();
+    expect(setHeader).not.toHaveBeenCalled();
+  });
+
+  it('课件预览 mode=preview → inline；下载 mode=download → attachment；detail.mode 对应', async () => {
+    const file = {
+      absPath: '/tmp/d.pdf',
+      fileName: 'deck.pdf',
+      contentType: 'application/pdf',
+      bytes: 7
+    };
+    const getCoursewareFile = vi.fn().mockResolvedValue(file);
+
+    const preview = buildAssetController({ getCoursewareFile });
+    const previewController = await preview.controllerPromise;
+    const resA = mockRes();
+    await previewController.previewCourseware(
+      '22222222-2222-2222-2222-222222222222',
+      req as never,
+      resA.res as never
+    );
+    expect(resA.headers['Content-Disposition']).toContain('inline');
+    expect(preview.audit.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetType: 'courseware',
+        detail: expect.objectContaining({ mode: 'preview', assetType: 'courseware' })
+      })
+    );
+
+    const download = buildAssetController({ getCoursewareFile });
+    const downloadController = await download.controllerPromise;
+    const resB = mockRes();
+    await downloadController.downloadCourseware(
+      '22222222-2222-2222-2222-222222222222',
+      req as never,
+      resB.res as never
+    );
+    expect(resB.headers['Content-Disposition']).toContain('attachment');
+    expect(download.audit.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        detail: expect.objectContaining({ mode: 'download', fileName: 'deck.pdf', bytes: 7 })
+      })
+    );
+  });
+
+  it('课件缺失 → 404 传播且不发审计', async () => {
+    const getCoursewareFile = vi.fn().mockRejectedValue(new NotFoundException('课件文件不存在'));
+    const { controllerPromise, audit } = buildAssetController({ getCoursewareFile });
+    const controller = await controllerPromise;
+    const { res } = mockRes();
+
+    const err = await controller
+      .downloadCourseware('22222222-2222-2222-2222-222222222222', req as never, res as never)
+      .catch(e => e);
+    expect(err).toBeInstanceOf(NotFoundException);
+    expect(audit.publish).not.toHaveBeenCalled();
   });
 });

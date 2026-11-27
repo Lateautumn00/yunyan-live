@@ -1,19 +1,29 @@
 <script setup lang="ts">
+/**
+ * 作者：项目组 ｜ 修改时间：2026-11-27 ｜ 文件作用：直播间全局管理页
+ * （直播间/录像/课件/课堂统计四页签；详情跳转独立页签页）。
+ */
 import { ref, onMounted, computed } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import { useUserStoreHook } from '@/store/modules/user';
 import {
   listLiveRooms,
   deleteLiveRoom,
-  getLiveRoom,
   listRecordings,
   deleteRecordings,
   listCoursewares,
   deleteCourseware,
+  getRoomStats,
+  listUsers,
+  downloadRecordingFile,
+  previewCoursewareFile,
+  downloadCoursewareFile,
+  blobErrorMessage,
   type LiveRoomItem,
   type RecordingItem,
-  type CoursewareItem
+  type CoursewareItem,
+  type RoomStats
 } from '@/api/admin';
 
 defineOptions({ name: 'AdminLiveList' });
@@ -24,10 +34,11 @@ defineOptions({ name: 'AdminLiveList' });
  * - 写：删除经 live-service（Janus 销毁 + 软删），仅超管（role=1）可见
  */
 const route = useRoute();
+const router = useRouter();
 const userStore = useUserStoreHook();
 const isSuperAdmin = computed(() => userStore.roles.includes('admin'));
 
-const activeTab = ref<'rooms' | 'recordings' | 'coursewares'>('rooms');
+const activeTab = ref<'rooms' | 'recordings' | 'coursewares' | 'stats'>('rooms');
 
 // ---------- 直播间 ----------
 const roomLoading = ref(false);
@@ -139,6 +150,70 @@ async function removeRecording(row: RecordingItem) {
   await fetchRecordings();
 }
 
+// ---------- M2/M5 资产下载与预览（P1a-12） ----------
+const recDownloading = ref(false);
+const cwBusy = ref(false);
+
+/** blob 触发浏览器保存（与用户导出 downloadExport 同模式） */
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+/** M2 录像下载：文件缺失/转码中展示后端明确错误，不展示空链 */
+async function handleDownloadRecording(row: RecordingItem) {
+  if (recDownloading.value) return;
+  recDownloading.value = true;
+  try {
+    const blob = await downloadRecordingFile(row.id);
+    saveBlob(blob, `${row.fileName || row.id}.mp4`);
+    ElMessage.success('已开始下载');
+  } catch (e) {
+    ElMessage.error(await blobErrorMessage(e));
+  } finally {
+    recDownloading.value = false;
+  }
+}
+
+/** M5 课件预览：blob 开新标签页内联渲染（PDF/图片） */
+async function handlePreviewCourseware(row: CoursewareItem) {
+  if (cwBusy.value) return;
+  cwBusy.value = true;
+  try {
+    const blob = await previewCoursewareFile(row.id);
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank');
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  } catch (e) {
+    ElMessage.error(await blobErrorMessage(e));
+  } finally {
+    cwBusy.value = false;
+  }
+}
+
+/** M5 课件下载 */
+async function handleDownloadCourseware(row: CoursewareItem) {
+  if (cwBusy.value) return;
+  cwBusy.value = true;
+  try {
+    const blob = await downloadCoursewareFile(row.id);
+    const name =
+      row.filext && !row.filename.endsWith(`.${row.filext}`)
+        ? `${row.filename}.${row.filext}`
+        : row.filename;
+    saveBlob(blob, name || row.id);
+    ElMessage.success('已开始下载');
+  } catch (e) {
+    ElMessage.error(await blobErrorMessage(e));
+  } finally {
+    cwBusy.value = false;
+  }
+}
+
 // ---------- 课件 ----------
 const cwLoading = ref(false);
 const coursewares = ref<CoursewareItem[]>([]);
@@ -206,22 +281,65 @@ function isOverdue(row: LiveRoomItem) {
   return !Number.isNaN(t) && t < Date.now();
 }
 
-// ---------- C2 详情（基础字段） ----------
-const detailVisible = ref(false);
-const detailLoading = ref(false);
-const detail = ref<LiveRoomItem | null>(null);
+// ---------- C2 详情（P1a-3 起改为独立页签页） ----------
+function openDetail(row: LiveRoomItem) {
+  router.push(`/admin/live/detail/${row.roomId}`);
+}
 
-async function openDetail(row: LiveRoomItem) {
-  detailVisible.value = true;
-  detailLoading.value = true;
+// ---------- C10 课堂统计（P1a-5） ----------
+const statsLoading = ref(false);
+const stats = ref<RoomStats | null>(null);
+const statsDateRange = ref<[number, number] | null>(null);
+const statsTeacherId = ref('');
+const teacherOptions = ref<{ id: string; username: string }[]>([]);
+
+/** 默认窗口：近 7 天（§9 默认时间窗） */
+function defaultStatsRange(): [number, number] {
+  return [Date.now() - 7 * 24 * 60 * 60 * 1000, Date.now()];
+}
+
+async function fetchStats() {
+  statsLoading.value = true;
   try {
-    detail.value = await getLiveRoom(row.roomId);
+    const range = statsDateRange.value ?? defaultStatsRange();
+    stats.value = await getRoomStats({
+      from: range[0],
+      to: range[1],
+      teacherId: statsTeacherId.value.trim() || undefined
+    });
   } catch (e: any) {
-    ElMessage.error(e?.message || '加载详情失败');
-    detailVisible.value = false;
+    ElMessage.error(e?.message || '加载课堂统计失败');
   } finally {
-    detailLoading.value = false;
+    statsLoading.value = false;
   }
+}
+
+/** 教师下拉：用户列表 role=1 拉一次（管理端低频操作，够用） */
+async function fetchTeachers() {
+  if (teacherOptions.value.length > 0) return;
+  try {
+    const res = await listUsers({ page: 1, pageSize: 100, role: 1 });
+    teacherOptions.value = (res.items ?? []).map(u => ({ id: u.id, username: u.username }));
+  } catch {
+    // 教师下拉失败不阻断统计（可手输）
+  }
+}
+
+/** 出勤率/观看分布桶 → 简单条形（无图表库，纯 CSS 宽度百分比） */
+function bucketWidth(count: number, buckets: { count: number }[]) {
+  const max = Math.max(...buckets.map(b => b.count), 1);
+  return `${Math.round((count / max) * 100)}%`;
+}
+
+function formatMinutes(min: number | null) {
+  if (min === null) return '—';
+  if (min >= 60) return `${(min / 60).toFixed(1)} 小时`;
+  return `${min.toFixed(1)} 分钟`;
+}
+
+function rateText(rate: number | null) {
+  if (rate === null) return '—';
+  return `${(rate * 100).toFixed(1)}%`;
 }
 
 function formatSize(bytes: number) {
@@ -256,6 +374,10 @@ onMounted(() => {
 function handleTabChange(name: string | number) {
   if (name === 'recordings' && records.value.length === 0) void fetchRecordings();
   if (name === 'coursewares' && coursewares.value.length === 0) void fetchCoursewares();
+  if (name === 'stats' && stats.value === null) {
+    void fetchTeachers();
+    void fetchStats();
+  }
 }
 </script>
 
@@ -374,8 +496,16 @@ function handleTabChange(name: string | number) {
           <el-table-column label="录制时间" width="180">
             <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="100" fixed="right">
+          <el-table-column label="操作" width="150" fixed="right">
             <template #default="{ row }">
+              <el-button
+                size="small"
+                type="primary"
+                :loading="recDownloading"
+                @click="handleDownloadRecording(row as RecordingItem)"
+              >
+                下载
+              </el-button>
               <el-button
                 v-if="isSuperAdmin"
                 size="small"
@@ -384,7 +514,6 @@ function handleTabChange(name: string | number) {
               >
                 删除
               </el-button>
-              <span v-else class="readonly">只读</span>
             </template>
           </el-table-column>
         </el-table>
@@ -443,8 +572,23 @@ function handleTabChange(name: string | number) {
           <el-table-column label="上传时间" width="180">
             <template #default="{ row }">{{ formatTime(row.createdAt) }}</template>
           </el-table-column>
-          <el-table-column label="操作" width="100" fixed="right">
+          <el-table-column label="操作" width="200" fixed="right">
             <template #default="{ row }">
+              <el-button
+                size="small"
+                :disabled="cwBusy"
+                @click="handlePreviewCourseware(row as CoursewareItem)"
+              >
+                预览
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                :disabled="cwBusy"
+                @click="handleDownloadCourseware(row as CoursewareItem)"
+              >
+                下载
+              </el-button>
               <el-button
                 v-if="isSuperAdmin"
                 size="small"
@@ -453,7 +597,6 @@ function handleTabChange(name: string | number) {
               >
                 删除
               </el-button>
-              <span v-else class="readonly">只读</span>
             </template>
           </el-table-column>
         </el-table>
@@ -469,34 +612,193 @@ function handleTabChange(name: string | number) {
           @size-change="fetchCoursewares"
         />
       </el-tab-pane>
-    </el-tabs>
 
-    <!-- C2 课堂详情（基础字段；P1 起扩展为页签） -->
-    <el-dialog v-model="detailVisible" title="课堂详情" width="560">
-      <div v-loading="detailLoading">
-        <el-descriptions v-if="detail" :column="1" border>
-          <el-descriptions-item label="房间名">{{ detail.title }}</el-descriptions-item>
-          <el-descriptions-item label="主讲人">{{ detail.speakerName }}</el-descriptions-item>
-          <el-descriptions-item label="房间号">{{ detail.joinCode }}</el-descriptions-item>
-          <el-descriptions-item label="状态">
-            {{ ROOM_STATUS[detail.status]?.label ?? detail.status }}
-            <el-tag v-if="isOverdue(detail)" type="danger" size="small">已超时</el-tag>
-          </el-descriptions-item>
-          <el-descriptions-item label="计划/开始时间">
-            {{ formatTime(detail.startTime) }}
-          </el-descriptions-item>
-          <el-descriptions-item label="时长">{{ detail.duration }}s</el-descriptions-item>
-          <el-descriptions-item label="当前在线">{{ detail.liveNums }}</el-descriptions-item>
-        </el-descriptions>
-      </div>
-      <template #footer>
-        <el-button @click="detailVisible = false">关闭</el-button>
-      </template>
-    </el-dialog>
+      <!-- C10 课堂统计（P1a-5） -->
+      <el-tab-pane label="课堂统计" name="stats" lazy>
+        <div class="search-bar">
+          <el-date-picker
+            v-model="statsDateRange"
+            type="datetimerange"
+            range-separator="至"
+            start-placeholder="统计开始时间"
+            end-placeholder="统计结束时间"
+            style="width: 340px"
+          />
+          <el-select
+            v-model="statsTeacherId"
+            placeholder="教师（可选）"
+            clearable
+            filterable
+            style="width: 180px"
+          >
+            <el-option v-for="t in teacherOptions" :key="t.id" :label="t.username" :value="t.id" />
+          </el-select>
+          <el-button type="primary" @click="fetchStats">查询</el-button>
+          <el-button @click="((statsDateRange = null), fetchStats())">近 7 天</el-button>
+        </div>
+
+        <div v-loading="statsLoading">
+          <template v-if="stats">
+            <!-- 指标卡 -->
+            <div class="stat-cards">
+              <div class="stat-card">
+                <div class="stat-label">计划房间</div>
+                <div class="stat-value">{{ stats.plannedRooms }}</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">已开播</div>
+                <div class="stat-value">{{ stats.startedRooms }}</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">开播率</div>
+                <div class="stat-value">{{ rateText(stats.startRate) }}</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">平均时长</div>
+                <div class="stat-value">{{ formatMinutes(stats.avgDurationMinutes) }}</div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-label">平均在线</div>
+                <div class="stat-value">{{ stats.avgOnline.toFixed(1) }}</div>
+                <div class="stat-note">5 分钟采样均值</div>
+              </div>
+            </div>
+
+            <div class="stat-charts">
+              <!-- 出勤率分布 -->
+              <div class="stat-panel">
+                <h4 class="section-title">出勤率分布（按轮次）</h4>
+                <div v-for="b in stats.attendanceBuckets" :key="b.bucket" class="bucket-row">
+                  <span class="bucket-name">{{ b.bucket }}</span>
+                  <div class="bucket-track">
+                    <div
+                      class="bucket-fill"
+                      :style="{ width: bucketWidth(b.count, stats.attendanceBuckets) }"
+                    />
+                  </div>
+                  <span class="bucket-count">{{ b.count }}</span>
+                </div>
+                <el-empty
+                  v-if="stats.attendanceBuckets.length === 0"
+                  description="窗口内无签到轮次"
+                  :image-size="60"
+                />
+              </div>
+
+              <!-- 观看分布 -->
+              <div class="stat-panel">
+                <h4 class="section-title">观看分布（按用户累计时长）</h4>
+                <div v-for="b in stats.watchBuckets" :key="b.bucket" class="bucket-row">
+                  <span class="bucket-name">{{ b.bucket }}</span>
+                  <div class="bucket-track">
+                    <div
+                      class="bucket-fill"
+                      :style="{ width: bucketWidth(b.count, stats.watchBuckets) }"
+                    />
+                  </div>
+                  <span class="bucket-count">{{ b.count }}</span>
+                </div>
+                <el-empty
+                  v-if="stats.watchBuckets.length === 0"
+                  description="窗口内无观看数据"
+                  :image-size="60"
+                />
+              </div>
+            </div>
+          </template>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
 <style scoped>
+.stat-cards {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+}
+
+.stat-card {
+  flex: 1;
+  min-width: 150px;
+  padding: 14px 16px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-lighter);
+}
+
+.stat-label {
+  font-size: 13px;
+  color: var(--el-text-color-secondary);
+  margin-bottom: 6px;
+}
+
+.stat-value {
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.stat-note {
+  font-size: 12px;
+  color: var(--el-text-color-placeholder);
+  margin-top: 4px;
+}
+
+.stat-charts {
+  display: flex;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.stat-panel {
+  flex: 1;
+  min-width: 320px;
+}
+
+.section-title {
+  margin: 8px 0 12px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.bucket-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.bucket-name {
+  width: 80px;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  flex-shrink: 0;
+}
+
+.bucket-track {
+  flex: 1;
+  height: 18px;
+  background: var(--el-fill-color-light);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.bucket-fill {
+  height: 100%;
+  background: var(--el-color-primary);
+  border-radius: 4px;
+}
+
+.bucket-count {
+  width: 48px;
+  text-align: right;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  flex-shrink: 0;
+}
+
 .admin-live-list {
   padding: 16px;
 }
