@@ -34,32 +34,37 @@
 
 ### 1.3 action 枚举与记录点（S12 DoD：登录/踢人/改密/删除/导出）
 
-| action                  | 触发点（gateway）                                               | actor              | detail（白名单收口）                                |
-| ----------------------- | --------------------------------------------------------------- | ------------------ | --------------------------------------------------- |
-| `auth.login.ok`         | POST user/user/login 上游认证成功                               | guid               | —                                                   |
-| `auth.login.failed`     | login 上游 gRPC 拒绝（捕获后重抛，不吞）                        | email              | `reason=rejected`, `status`（HTTP 码）              |
-| `session.kick`          | login 时旧会话被顶下线（`createSession` 回传 oldSid 非空）      | guid               | `reason=replaced_by_login`（sid 不落库）            |
-| `user.reset_password`   | POST resetPassword 成功后                                       | guid（缺省 email） | `sessionsRevoked`                                   |
-| `user.change_password`  | POST changePassword 成功后                                      | userId             | `sessionsRevoked=true`                              |
-| `live.delete`           | DELETE deleteLive 成功后                                        | userId             | —（target=room）                                    |
-| `video.delete_rooms`    | DELETE deleteVideo 按房间删，**逐房一条**                       | userId             | —（target=room）                                    |
-| `video.delete_ids`      | DELETE deleteVideoByIds 按视频删，**逐 id 一条**                | userId             | —（target=video）                                   |
-| `courseware.delete`     | DELETE deleteCourseware 成功后                                  | userId             | —（target=courseware）                              |
-| `recording.export`      | downloadRecording `download=true` 且 mp4 就绪、**流式输出前**   | userId             | `roomId`, `bytes`（转码轮询 `download=false` 不记） |
-| `moderation.mute`       | POST live/push/mute gRPC 落库成功且广播后（F3）                 | userId             | `userId`（被禁者）, `minutes`（target=room）        |
-| `moderation.kick`       | POST live/push/kick gRPC 落库成功且广播后（F3）                 | userId             | `userId`（被踢者）（target=room）                   |
-| `moderation.release`    | POST live/push/release gRPC 落库成功且广播后（F3）              | userId             | `userId`, `kind`（target=room）                     |
-| `message.recall`        | POST live/push/recall gRPC 落库成功且广播后（F4）；幂等重复不记 | userId             | `roomId`（target=message, targetId=msgId）          |
-| `admin.login.ok`        | POST admin/login 上游 admin-service 认证成功                    | adminId            | —                                                   |
-| `admin.login.failed`    | admin/login 上游 gRPC 拒绝（捕获后重抛，不吞）                  | username           | `reason=rejected`                                   |
-| `admin.ban_user`        | POST admin/users/:id/ban 成功后（含 revokeAllSessions）         | adminId            | `reason`（target=user, targetId=userId）            |
-| `admin.unban_user`      | POST admin/users/:id/unban 成功后                               | adminId            | —（target=user, targetId=userId）                   |
-| `admin.role_change`     | POST admin/users/:id/role 或 admins/:id/role 成功后             | adminId            | `role`（target 视 targetType）                      |
-| `admin.admin_create`    | POST admin/admins 成功后                                        | adminId            | `username`, `role`（target=admin）                  |
-| `admin.status_change`   | POST admin/admins/:id/status 成功后                             | adminId            | `status`（target=admin）                            |
-| `admin.password_change` | POST admin/me/password 成功后（自增 token_version）             | adminId            | —（target=admin, targetId=操作者本人）              |
-| `admin.password_reset`  | POST admin/admins/:id/password 成功后（role=1 被拒不记）        | adminId            | —（target=admin, targetId=被重置者）                |
-| `admin.admin_delete`    | DELETE admin/admins/:id 成功后（硬删，审计留 username/role）    | adminId            | `username`, `role`（target=admin）                  |
+| action                        | 触发点（gateway）                                               | actor              | detail（白名单收口）                                |
+| ----------------------------- | --------------------------------------------------------------- | ------------------ | --------------------------------------------------- |
+| `auth.login.ok`               | POST user/user/login 上游认证成功                               | guid               | —                                                   |
+| `auth.login.failed`           | login 上游 gRPC 拒绝（捕获后重抛，不吞）                        | email              | `reason=rejected`, `status`（HTTP 码）              |
+| `session.kick`                | login 时旧会话被顶下线（`createSession` 回传 oldSid 非空）      | guid               | `reason=replaced_by_login`（sid 不落库）            |
+| `user.reset_password`         | POST resetPassword 成功后                                       | guid（缺省 email） | `sessionsRevoked`                                   |
+| `user.change_password`        | POST changePassword 成功后                                      | userId             | `sessionsRevoked=true`                              |
+| `live.delete`                 | DELETE deleteLive 成功后                                        | userId             | —（target=room）                                    |
+| `video.delete_rooms`          | DELETE deleteVideo 按房间删，**逐房一条**                       | userId             | —（target=room）                                    |
+| `video.delete_ids`            | DELETE deleteVideoByIds 按视频删，**逐 id 一条**                | userId             | —（target=video）                                   |
+| `courseware.delete`           | DELETE deleteCourseware 成功后                                  | userId             | —（target=courseware）                              |
+| `recording.export`            | downloadRecording `download=true` 且 mp4 就绪、**流式输出前**   | userId             | `roomId`, `bytes`（转码轮询 `download=false` 不记） |
+| `moderation.mute`             | POST live/push/mute gRPC 落库成功且广播后（F3）                 | userId             | `userId`（被禁者）, `minutes`（target=room）        |
+| `moderation.kick`             | POST live/push/kick gRPC 落库成功且广播后（F3）                 | userId             | `userId`（被踢者）（target=room）                   |
+| `moderation.release`          | POST live/push/release gRPC 落库成功且广播后（F3）              | userId             | `userId`, `kind`（target=room）                     |
+| `message.recall`              | POST live/push/recall gRPC 落库成功且广播后（F4）；幂等重复不记 | userId             | `roomId`（target=message, targetId=msgId）          |
+| `admin.login.ok`              | POST admin/login 上游 admin-service 认证成功                    | adminId            | —                                                   |
+| `admin.login.failed`          | admin/login 上游 gRPC 拒绝（捕获后重抛，不吞）                  | username           | `reason=rejected`                                   |
+| `admin.ban_user`              | POST admin/users/:id/ban 成功后（含 revokeAllSessions）         | adminId            | `reason`（target=user, targetId=userId）            |
+| `admin.unban_user`            | POST admin/users/:id/unban 成功后                               | adminId            | —（target=user, targetId=userId）                   |
+| `admin.role_change`           | POST admin/users/:id/role 或 admins/:id/role 成功后             | adminId            | `role`（target 视 targetType）                      |
+| `admin.admin_create`          | POST admin/admins 成功后                                        | adminId            | `username`, `role`（target=admin）                  |
+| `admin.status_change`         | POST admin/admins/:id/status 成功后                             | adminId            | `status`（target=admin）                            |
+| `admin.password_change`       | POST admin/me/password 成功后（自增 token_version）             | adminId            | —（target=admin, targetId=操作者本人）              |
+| `admin.password_reset`        | POST admin/admins/:id/password 成功后（role=1 被拒不记）        | adminId            | —（target=admin, targetId=被重置者）                |
+| `admin.admin_delete`          | DELETE admin/admins/:id 成功后（硬删，审计留 username/role）    | adminId            | `username`, `role`（target=admin）                  |
+| `admin.force_offline`         | POST admin/users/:id/offline 成功后（admin-console P0）         | adminId            | `reason`, `degraded`（target=user）                 |
+| `admin.view_sensitive`        | GET admin/users/:id?reveal=1 返回完整邮箱后（P0）               | adminId            | `field`（target=user）                              |
+| `admin.user_reset_email_sent` | 触发用户密码重置邮件成功后（P1，U7）                            | adminId            | —（target=user）                                    |
+| `admin.export_data`           | 导出任务创建/下载成功后（P1+，U11/A6/C13）                      | adminId            | `module`, `rows`, `filters`                         |
+| `admin.moderate_user`         | 后台禁言/踢出成功后（P2，I4 启用时）                            | adminId            | `kind`, `reason`（target=user）                     |
 
 - **降级留痕（拍板）**：板书导出（F6.1 `exportBoard`）是纯客户端导出，无服务端端点，
   **不可审计**——经拍板不为打点新增端点，该记录点以此文档降级说明收口。

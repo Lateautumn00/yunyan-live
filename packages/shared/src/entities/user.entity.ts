@@ -3,9 +3,11 @@ import {
   PrimaryGeneratedColumn,
   Column,
   CreateDateColumn,
-  UpdateDateColumn
+  UpdateDateColumn,
+  Index
 } from 'typeorm';
 
+@Index('idx_users_created', ['createdAt', 'id'])
 @Entity('users')
 export class User {
   @PrimaryGeneratedColumn('uuid')

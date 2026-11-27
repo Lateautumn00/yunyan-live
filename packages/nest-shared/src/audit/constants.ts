@@ -29,7 +29,13 @@ export const AUDIT_ACTIONS = {
   ADMIN_PASSWORD_CHANGE: 'admin.password_change',
   ADMIN_PASSWORD_RESET: 'admin.password_reset',
   ADMIN_LOGIN_OK: 'admin.login.ok',
-  ADMIN_LOGIN_FAILED: 'admin.login.failed'
+  ADMIN_LOGIN_FAILED: 'admin.login.failed',
+  // admin-console P0/P1（同步 docs/research/data-retention-policy.md 与需求文档附录 C）
+  ADMIN_FORCE_OFFLINE: 'admin.force_offline',
+  ADMIN_VIEW_SENSITIVE: 'admin.view_sensitive',
+  ADMIN_USER_RESET_EMAIL_SENT: 'admin.user_reset_email_sent',
+  ADMIN_EXPORT_DATA: 'admin.export_data',
+  ADMIN_MODERATE_USER: 'admin.moderate_user'
 } as const;
 
 export type AuditAction = (typeof AUDIT_ACTIONS)[keyof typeof AUDIT_ACTIONS];

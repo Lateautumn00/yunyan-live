@@ -72,6 +72,8 @@ export interface UserListResult {
   msg: string;
   total: number;
   items: UserItem[];
+  /** U1 keyset 下一页游标；非 keyset 请求恒 null */
+  nextCursor?: string | null;
 }
 
 export interface CommonResult {
@@ -310,15 +312,31 @@ export class AdminService {
     keyword: string;
     role: number;
     status: string;
+    createdFrom?: number;
+    createdTo?: number;
+    emailDomain?: string;
+    online?: string; // '1' 在线 | '0' 离线 | undefined 不筛
+    onlineGuids?: string[]; // 当前会话在线 guid 全集（controller 从 Redis 解析）
+    cursor?: string;
   }): Promise<UserListResult> {
-    const { total, items } = await this.usersAdminService.list({
+    const { total, items, nextCursor } = await this.usersAdminService.list({
       page: data.page || 1,
       pageSize: data.page_size || 20,
       keyword: data.keyword || undefined,
       role: data.role || -1,
-      status: data.status || undefined
+      status: data.status || undefined,
+      createdFrom: data.createdFrom,
+      createdTo: data.createdTo,
+      emailDomain: data.emailDomain,
+      online: data.online,
+      onlineGuids: data.onlineGuids,
+      cursor: data.cursor
     });
-    return ok({ total, items: items.map(u => this.toUserItem(u)) }) as unknown as UserListResult;
+    return ok({
+      total,
+      items: items.map(u => this.toUserItem(u)),
+      nextCursor
+    }) as unknown as UserListResult;
   }
 
   async getUser(data: { user_id: string }): Promise<UserGetResult> {
@@ -393,12 +411,16 @@ export class AdminService {
     page_size: number;
     keyword: string;
     room_id: string;
+    from_ms?: number;
+    to_ms?: number;
   }): Promise<RecordingListResult> {
     const { total, items } = await this.liveAdminService.listRecordings({
       page: data.page || 1,
       pageSize: data.page_size || 20,
       keyword: data.keyword || undefined,
-      roomId: data.room_id || undefined
+      roomId: data.room_id || undefined,
+      fromMs: data.from_ms,
+      toMs: data.to_ms
     });
     return ok({ total, items }) as unknown as RecordingListResult;
   }
@@ -408,12 +430,16 @@ export class AdminService {
     page_size: number;
     keyword: string;
     room_id: string;
+    from_ms?: number;
+    to_ms?: number;
   }): Promise<CoursewareListResult> {
     const { total, items } = await this.liveAdminService.listCoursewares({
       page: data.page || 1,
       pageSize: data.page_size || 20,
       keyword: data.keyword || undefined,
-      roomId: data.room_id || undefined
+      roomId: data.room_id || undefined,
+      fromMs: data.from_ms,
+      toMs: data.to_ms
     });
     return ok({ total, items }) as unknown as CoursewareListResult;
   }

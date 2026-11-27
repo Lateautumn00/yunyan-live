@@ -42,6 +42,8 @@ export interface UserItem {
   bannedAt: string | null;
   bannedBy: string | null;
   createdAt: string;
+  /** 会话在线状态；null = Redis 不可用（展示「暂不可用」，不得当离线） */
+  online?: boolean | null;
 }
 
 export interface PagedAdmins {
@@ -52,6 +54,8 @@ export interface PagedAdmins {
 export interface PagedUsers {
   total: number;
   items: UserItem[];
+  /** keyset 下一页游标；无 cursor 请求恒 null */
+  nextCursor?: string | null;
 }
 
 // ---------- 端点 ----------
@@ -103,7 +107,22 @@ export const listUsers = (params: {
   keyword?: string;
   role?: number;
   status?: string;
+  /** 注册时间窗（epoch ms） */
+  createdFrom?: number;
+  createdTo?: number;
+  /** 邮箱域，如 example.com */
+  emailDomain?: string;
+  /** 在线状态：'1' 在线 | '0' 离线 */
+  online?: string;
+  /** keyset 游标 */
+  cursor?: string;
 }) => http.request<PagedUsers>('get', '/admin/users', { params });
+
+/** 用户详情；reveal=1 时超管取完整邮箱并记审计 */
+export const getUserDetail = (userId: string, reveal?: boolean) =>
+  http.request<{ code: number; msg: string; data: UserItem }>('get', `/admin/users/${userId}`, {
+    params: reveal ? { reveal: 1 } : {}
+  });
 
 export const banUser = (userId: string, reason?: string) =>
   http.request<{ code: number; msg: string }>('post', `/admin/users/${userId}/ban`, {
@@ -117,6 +136,14 @@ export const setUserRole = (userId: string, role: number) =>
   http.request<{ code: number; msg: string }>('post', `/admin/users/${userId}/role`, {
     data: { role }
   });
+
+/** U6 强制下线；reason 必填（A5）。服务不可用时后端 503，前端须如实提示而非当成功 */
+export const forceOffline = (userId: string, reason: string) =>
+  http.request<{ code: number; msg: string; data: { hadSession: boolean } }>(
+    'post',
+    `/admin/users/${userId}/offline`,
+    { data: { reason } }
+  );
 
 // ---------- 批次 7c：直播间全局管理 ----------
 
@@ -156,6 +183,8 @@ export interface CoursewareItem {
   filesize: number;
   fileurl: string;
   createUserId: string;
+  /** 上传人展示名（M4） */
+  uploader: string;
   createdAt: string;
 }
 
@@ -184,6 +213,17 @@ export interface DashboardStats {
   totalCoursewares: number;
   todayNewRooms: number;
 }
+
+/** O1 在线总览：sessionOnline=null 表示 Redis 不可用（展示「暂不可用」，不得当 0） */
+export interface OnlineOverview {
+  sessionOnline: number | null;
+  classroomOnline: number;
+  degraded: boolean;
+  basis: { sessionOnline: string; classroomOnline: string; refresh: string };
+}
+
+export const getOnlineOverview = () =>
+  http.request<OnlineOverview>('get', '/admin/online/overview');
 
 export interface AuditLogItem {
   id: string;
@@ -215,21 +255,27 @@ export const listLiveRooms = (params: {
 export const getLiveRoom = (roomId: string) =>
   http.request<LiveRoomItem>('get', `/admin/live/rooms/${roomId}`);
 
-export const deleteLiveRoom = (roomId: string) =>
-  http.request<{ code: number; msg: string }>('delete', `/admin/live/rooms/${roomId}`);
+export const deleteLiveRoom = (roomId: string, reason: string) =>
+  http.request<{ code: number; msg: string }>('delete', `/admin/live/rooms/${roomId}`, {
+    params: { reason }
+  });
 
 export const listRecordings = (params: {
   page?: number;
   pageSize?: number;
   keyword?: string;
   roomId?: string;
+  /** 录制时间窗（epoch ms） */
+  from?: number;
+  to?: number;
 }) => http.request<PagedRecordings>('get', '/admin/live/recordings', { params });
 
-export const deleteRecordings = (by: 'room' | 'video', ids: string[]) =>
+/** A5：by/deleteRecordings 均需 reason（后端必填） */
+export const deleteRecordings = (by: 'room' | 'video', ids: string[], reason: string) =>
   http.request<{ code: number; msg: string; deleted: number }>(
     'post',
     '/admin/live/recordings/delete',
-    { data: { by, ids } }
+    { data: { by, ids, reason } }
   );
 
 export const listCoursewares = (params: {
@@ -237,10 +283,15 @@ export const listCoursewares = (params: {
   pageSize?: number;
   keyword?: string;
   roomId?: string;
+  /** 上传时间窗（epoch ms） */
+  from?: number;
+  to?: number;
 }) => http.request<PagedCoursewares>('get', '/admin/live/coursewares', { params });
 
-export const deleteCourseware = (id: string) =>
-  http.request<{ code: number; msg: string }>('delete', `/admin/live/coursewares/${id}`);
+export const deleteCourseware = (id: string, reason: string) =>
+  http.request<{ code: number; msg: string }>('delete', `/admin/live/coursewares/${id}`, {
+    params: { reason }
+  });
 
 // ---------- 批次 7c：数据看板 / 审计日志 ----------
 

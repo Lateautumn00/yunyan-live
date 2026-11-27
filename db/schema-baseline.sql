@@ -626,6 +626,13 @@ CREATE INDEX idx_user_watch_times_created ON public.user_watch_times USING btree
 
 
 --
+-- Name: idx_user_watch_times_open; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_user_watch_times_open ON public.user_watch_times USING btree (room_id) WHERE (left_at IS NULL);
+
+
+--
 -- Name: idx_user_watch_times_room_created; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -633,10 +640,24 @@ CREATE INDEX idx_user_watch_times_room_created ON public.user_watch_times USING 
 
 
 --
+-- Name: idx_user_watch_times_user; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_user_watch_times_user ON public.user_watch_times USING btree (user_id, created_at);
+
+
+--
 -- Name: idx_users_banned_at; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_users_banned_at ON public.users USING btree (banned_at) WHERE (banned_at IS NOT NULL);
+
+
+--
+-- Name: idx_users_created; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_users_created ON public.users USING btree (created_at DESC, id DESC);
 
 
 --

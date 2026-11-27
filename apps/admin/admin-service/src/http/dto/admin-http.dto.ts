@@ -95,12 +95,20 @@ export class ResetPasswordDto {
   newPassword: string;
 }
 
+/** A5 敏感操作：封禁原因全站必填（不提供「或仅弹窗」路径） */
 export class BanUserDto {
   @Transform(emptyToUndefined)
-  @IsOptional()
   @IsString()
   @MaxLength(200)
-  reason?: string;
+  reason: string;
+}
+
+/** U6 强制下线（admin-console P0）：原因必填（A5 敏感操作全站必填） */
+export class ForceOfflineDto {
+  @Transform(emptyToUndefined)
+  @IsString()
+  @MaxLength(200)
+  reason: string;
 }
 
 export class UserRoleDto {
@@ -108,6 +116,7 @@ export class UserRoleDto {
   role: number;
 }
 
+/** A5 敏感操作：删除原因全站必填，进审计 detail */
 export class DeleteRecordingsDto {
   @IsIn(['room', 'video'])
   by: 'room' | 'video';
@@ -115,6 +124,11 @@ export class DeleteRecordingsDto {
   @IsArray()
   @IsString({ each: true })
   ids: string[];
+
+  @Transform(emptyToUndefined)
+  @IsString()
+  @MaxLength(200)
+  reason: string;
 }
 
 export class AdminListQueryDto {
@@ -148,6 +162,40 @@ export class UserListQueryDto extends AdminListQueryDto {
   @IsOptional()
   @IsIn(['active', 'banned'])
   status?: string;
+
+  /** 注册时间窗起（epoch ms，含）；admin-console U1 */
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  createdFrom?: number;
+
+  /** 注册时间窗止（epoch ms，含）；admin-console U1 */
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  createdTo?: number;
+
+  /** 邮箱域筛选（如 example.com，匹配 *@domain）；admin-console U1 */
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  emailDomain?: string;
+
+  /** 在线状态筛选：1=会话在线 0=离线；缺省=不筛。Redis 不可用时服务端拒绝而非假装离线 */
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsIn(['1', '0'])
+  online?: string;
+
+  /** keyset 游标（createdAt ms|id）；缺省走 OFFSET。admin-console U1 对齐 F16 */
+  @Transform(emptyToUndefined)
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  cursor?: string;
 }
 
 export class LiveRoomListQueryDto extends AdminListQueryDto {
@@ -178,6 +226,20 @@ export class RoomScopedListQueryDto extends AdminListQueryDto {
   @IsString()
   @MaxLength(50)
   roomId?: string;
+
+  /** 上传/录制时间窗起（epoch ms，含）；M1/M4 */
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  from?: number;
+
+  /** 上传/录制时间窗止（epoch ms，含）；M1/M4 */
+  @Transform(toNumberOrUndefined)
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  to?: number;
 }
 
 export class AuditLogQueryDto {

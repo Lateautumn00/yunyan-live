@@ -20,6 +20,15 @@ export default {
         title: $t('menus.adminDashboard'),
         showLink: true
       }
+    },
+    {
+      path: '/admin/dashboard/permissions',
+      name: 'AdminPermissions',
+      component: () => import('@/views/admin/permissions/index.vue'),
+      meta: {
+        title: $t('menus.adminPermissions'),
+        showLink: true
+      }
     }
   ]
 } satisfies RouteConfigsTable;

@@ -11,6 +11,7 @@ import {
   Post,
   Query,
   Request,
+  ServiceUnavailableException,
   UnauthorizedException,
   UseGuards
 } from '@nestjs/common';
@@ -29,9 +30,11 @@ import {
   type AuditPublisher
 } from '@yunyan-live/nest-shared';
 import { AdminService, type AdminItem, type UserItem } from '../admin/admin.service';
+import { DashboardAdminService } from '../dashboard-admin/dashboard-admin.service';
 import { LiveAdminService } from '../live-admin/live-admin.service';
 import { JanusClient } from './janus.client';
 import { LoginThrottleGuard } from './login-throttle.guard';
+import { ipForRole, maskEmail } from './masking';
 import {
   AdminListQueryDto,
   AdminRoleDto,
@@ -41,6 +44,7 @@ import {
   ChangeOwnPasswordDto,
   CreateAdminDto,
   DeleteRecordingsDto,
+  ForceOfflineDto,
   LiveRoomListQueryDto,
   LoginDto,
   ResetPasswordDto,
@@ -74,6 +78,7 @@ export class AdminHttpController {
     private readonly janus: JanusClient,
     private readonly jwtService: JwtService,
     private readonly sessionService: SessionService,
+    private readonly dashboardAdminService: DashboardAdminService,
     @Inject(AUDIT_PUBLISHER) private readonly audit: AuditPublisher
   ) {}
 
@@ -330,38 +335,85 @@ export class AdminHttpController {
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
   async listUsers(@Query() query: UserListQueryDto) {
+    // online 筛选是 Redis 语义，先解析在线 guid 集合再下推 DB；Redis 故障时明确报不可用，
+    // 不得当作「无人在线」返回空集（需求 §4.3 交互：不展示假 0）。
+    let onlineGuids: string[] | undefined;
+    if (query.online !== undefined) {
+      const guids = await this.sessionService.listOnlineGuids();
+      if (guids === null) {
+        throw new ServiceUnavailableException('在线状态服务暂不可用，请稍后重试');
+      }
+      onlineGuids = guids;
+    }
+
     const result = await this.adminService.listUsers({
       page: query.page ?? 1,
       page_size: query.pageSize ?? 20,
       keyword: query.keyword ?? '',
       role: query.role ?? -1,
-      status: query.status ?? ''
+      status: query.status ?? '',
+      createdFrom: query.createdFrom,
+      createdTo: query.createdTo,
+      emailDomain: query.emailDomain,
+      online: query.online,
+      onlineGuids,
+      cursor: query.cursor
     });
+
+    // 在线状态列：批量 mget（当前页 20/50/100 条一次往返）；Redis 故障 → null 由前端展示「暂不可用」
+    const ids = (result.items ?? []).map(u => u.id);
+    const onlineMap = await this.sessionService.getOnlineStatus(ids);
+
     return {
       total: result.total ?? 0,
+      nextCursor: result.nextCursor ?? null,
+      // 列表邮箱对所有角色脱敏（服务端裁决）；超管看完整值走详情 reveal
       items: (result.items ?? []).map((u: UserItem) => ({
         id: u.id,
         username: u.username,
-        email: u.email,
+        email: maskEmail(u.email),
         role: u.role,
         status: u.status,
         bannedAt: u.banned_at,
         bannedBy: u.banned_by,
-        createdAt: u.created_at
+        createdAt: u.created_at,
+        online: onlineMap ? (onlineMap.get(u.id) ?? false) : null
       }))
     };
   }
 
+  /**
+   * 用户详情：默认脱敏（两角色一致）；超管可带 reveal=1 取完整邮箱，
+   * 并记 admin.view_sensitive 审计（需求 §4.2 交互规则）。
+   */
   @Get('users/:id')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async getUser(@Param('id', ParseUUIDPipe) userId: string) {
+  async getUser(
+    @Param('id', ParseUUIDPipe) userId: string,
+    @Query('reveal') revealRaw?: string,
+    @Request() req?: AdminRequestUser
+  ) {
     const result = await this.adminService.getUser({ user_id: userId });
     const u = result.data;
+    const reveal = revealRaw === '1' || revealRaw === 'true';
+    if (reveal && req?.user.role !== 1) throw new ForbiddenException('仅超管可查看完整邮箱');
+    const email = reveal ? u.email : maskEmail(u.email);
+    if (reveal) {
+      this.audit.publish({
+        actor: req?.user.adminId,
+        action: AUDIT_ACTIONS.ADMIN_VIEW_SENSITIVE,
+        targetType: 'user',
+        targetId: userId,
+        requestId: req?.requestId,
+        ip: req?.ip,
+        detail: { field: 'email' }
+      });
+    }
     return {
       id: u.id,
       username: u.username,
-      email: u.email,
+      email,
       role: u.role,
       status: u.status,
       bannedAt: u.banned_at,
@@ -378,9 +430,10 @@ export class AdminHttpController {
     @Body() body: BanUserDto,
     @Request() req: AdminRequestUser
   ) {
-    const reason = body.reason ?? 'admin.ban';
+    const reason = body.reason;
     const result = await this.adminService.banUser({ user_id: userId, reason }, req.user.adminId);
-    await this.sessionService.revokeAllSessions(userId);
+    // 吊销失败不阻断封禁（封禁状态已落库），但必须如实记 degraded，不得假装成功
+    const revoke = await this.sessionService.revokeAllSessions(userId);
     this.audit.publish({
       actor: req.user.adminId,
       action: AUDIT_ACTIONS.ADMIN_BAN_USER,
@@ -388,9 +441,42 @@ export class AdminHttpController {
       targetId: userId,
       requestId: req.requestId,
       ip: req.ip,
-      detail: { reason }
+      detail: { reason, ...(revoke.ok ? {} : { degraded: true }) }
     });
-    return result;
+    return { ...result, sessionRevoked: revoke.ok };
+  }
+
+  /**
+   * U6/O5 强制下线（admin-console P0）：单条、二次确认由前端保证，原因必填（A5）。
+   * 结果如实返回：ok=false 时 msg 说明服务不可用，审计 detail 记 degraded——
+   * 不得把 Redis 故障记成下线成功（需求 §5.2.4 交互）。
+   */
+  @Post('users/:id/offline')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1)
+  async forceOffline(
+    @Param('id', ParseUUIDPipe) userId: string,
+    @Body() body: ForceOfflineDto,
+    @Request() req: AdminRequestUser
+  ) {
+    const revoke = await this.sessionService.revokeAllSessions(userId);
+    this.audit.publish({
+      actor: req.user.adminId,
+      action: AUDIT_ACTIONS.ADMIN_FORCE_OFFLINE,
+      targetType: 'user',
+      targetId: userId,
+      requestId: req.requestId,
+      ip: req.ip,
+      detail: { reason: body.reason, ...(revoke.ok ? {} : { degraded: true }) }
+    });
+    if (!revoke.ok) {
+      throw new ServiceUnavailableException('会话服务暂不可用，下线未执行（已记审计 degraded）');
+    }
+    return {
+      code: 1000,
+      msg: revoke.hadSession ? 'ok' : 'ok（目标当前无有效会话，已确保不可复用）',
+      data: { hadSession: revoke.hadSession }
+    };
   }
 
   @Post('users/:id/unban')
@@ -465,7 +551,14 @@ export class AdminHttpController {
   @Delete('live/rooms/:roomId')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async deleteLiveRoom(@Param('roomId') roomId: string, @Request() req: AdminRequestUser) {
+  async deleteLiveRoom(
+    @Param('roomId') roomId: string,
+    @Query('reason') reasonRaw: string | undefined,
+    @Request() req: AdminRequestUser
+  ) {
+    // A5：删除原因必填（DELETE 用 query 传原因，进审计 detail）
+    const reason = (reasonRaw ?? '').trim();
+    if (!reason || reason.length > 200) throw new BadRequestException('删除原因必填（≤200 字）');
     await this.janus.destroyRoom(roomId);
     await this.liveAdminService.deleteRoom(roomId);
     this.audit.publish({
@@ -475,7 +568,7 @@ export class AdminHttpController {
       targetId: roomId,
       requestId: req.requestId,
       ip: req.ip,
-      detail: { byAdmin: true }
+      detail: { byAdmin: true, reason }
     });
     return ok({});
   }
@@ -488,7 +581,9 @@ export class AdminHttpController {
       page: query.page ?? 1,
       page_size: query.pageSize ?? 20,
       keyword: query.keyword ?? '',
-      room_id: query.roomId ?? ''
+      room_id: query.roomId ?? '',
+      from_ms: query.from,
+      to_ms: query.to
     });
     return {
       total: result.total ?? 0,
@@ -518,7 +613,7 @@ export class AdminHttpController {
         targetId: ids.join(','),
         requestId: req.requestId,
         ip: req.ip,
-        detail: { byAdmin: true, count: ids.length }
+        detail: { byAdmin: true, count: ids.length, reason: body.reason }
       });
     } else {
       await this.liveAdminService.deleteVideosByRoomIds(ids);
@@ -529,7 +624,7 @@ export class AdminHttpController {
         targetId: ids.join(','),
         requestId: req.requestId,
         ip: req.ip,
-        detail: { byAdmin: true, count: ids.length }
+        detail: { byAdmin: true, count: ids.length, reason: body.reason }
       });
     }
     return ok({ deleted: ids.length });
@@ -543,7 +638,9 @@ export class AdminHttpController {
       page: query.page ?? 1,
       page_size: query.pageSize ?? 20,
       keyword: query.keyword ?? '',
-      room_id: query.roomId ?? ''
+      room_id: query.roomId ?? '',
+      from_ms: query.from,
+      to_ms: query.to
     });
     return {
       total: result.total ?? 0,
@@ -554,7 +651,14 @@ export class AdminHttpController {
   @Delete('live/coursewares/:id')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1)
-  async deleteCourseware(@Param('id', ParseUUIDPipe) id: string, @Request() req: AdminRequestUser) {
+  async deleteCourseware(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Query('reason') reasonRaw: string | undefined,
+    @Request() req: AdminRequestUser
+  ) {
+    // A5：删除原因必填
+    const reason = (reasonRaw ?? '').trim();
+    if (!reason || reason.length > 200) throw new BadRequestException('删除原因必填（≤200 字）');
     await this.liveAdminService.deleteCourseware(id);
     this.audit.publish({
       actor: req.user.adminId,
@@ -563,7 +667,7 @@ export class AdminHttpController {
       targetId: id,
       requestId: req.requestId,
       ip: req.ip,
-      detail: { byAdmin: true }
+      detail: { byAdmin: true, reason }
     });
     return ok({});
   }
@@ -578,10 +682,36 @@ export class AdminHttpController {
     return result.data;
   }
 
+  /**
+   * O1 在线总览（admin-console P0）：双口径。
+   * - sessionOnline：Redis 活跃会话数（口径为「活跃会话」，非精确在线；TTL 过期前含异常退出）；
+   *   Redis 故障 → null（degraded），前端展示「暂不可用」，不得当 0。
+   * - classroomOnline：直播中房间的活跃观看人数（P0 近似，见 DashboardAdminService 注释）。
+   */
+  @Get('online/overview')
+  @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
+  @AdminRoles(1, 2)
+  async onlineOverview() {
+    const guids = await this.sessionService.listOnlineGuids();
+    const classroomOnline = await this.dashboardAdminService.classroomOnline();
+    return {
+      sessionOnline: guids === null ? null : guids.length,
+      classroomOnline,
+      degraded: guids === null,
+      // O6 口径说明随数据返回，前端展示，避免文档与实现漂移
+      basis: {
+        sessionOnline: '活跃会话数（Redis 会话键，TTL 7 天，含异常退出未登出）',
+        classroomOnline: '直播中房间内有活跃观看记录的人数（left_at IS NULL，P0 近似口径）',
+        refresh: '进入页面时拉取，不自动轮询'
+      }
+    };
+  }
+
   @Get('audit/logs')
   @UseGuards(AdminJwtAuthGuard, AdminRolesGuard)
   @AdminRoles(1, 2)
-  async listAuditLogs(@Query() query: AuditLogQueryDto) {
+  async listAuditLogs(@Query() query: AuditLogQueryDto, @Request() req: AdminRequestUser) {
+    const role = req.user.role;
     const result = await this.adminService.listAuditLogs({
       page: query.page ?? 1,
       page_size: query.pageSize ?? 50,
@@ -609,7 +739,7 @@ export class AdminHttpController {
           targetType: row.targetType,
           targetId: row.targetId,
           requestId: row.requestId,
-          ip: row.ip,
+          ip: ipForRole(row.ip ?? '', role),
           detail
         };
       })

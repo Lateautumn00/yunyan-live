@@ -32,6 +32,9 @@ export interface ListRecordingsQuery {
   pageSize: number;
   keyword?: string;
   roomId?: string;
+  /** 录制时间窗（epoch ms 含）；M1 */
+  fromMs?: number;
+  toMs?: number;
 }
 
 export interface ListCoursewaresQuery {
@@ -39,6 +42,9 @@ export interface ListCoursewaresQuery {
   pageSize: number;
   keyword?: string;
   roomId?: string;
+  /** 上传时间窗（epoch ms 含）；M4 */
+  fromMs?: number;
+  toMs?: number;
 }
 
 export interface LiveRoomRow {
@@ -77,6 +83,8 @@ export interface CoursewareRow {
   filesize: number;
   fileurl: string;
   createUserId: string;
+  /** 上传人展示名（M4）：users.username，无对应用户回退 createUserId */
+  uploader: string;
   createdAt: string;
 }
 
@@ -201,6 +209,12 @@ export class LiveAdminService {
       );
     }
     if (query.roomId) where.push(`v."roomId" = ${add(query.roomId)}`);
+    if (query.fromMs !== undefined) {
+      where.push(`v."createdAt" >= to_timestamp(${add(query.fromMs / 1000)})`);
+    }
+    if (query.toMs !== undefined) {
+      where.push(`v."createdAt" <= to_timestamp(${add(query.toMs / 1000)})`);
+    }
     const from = `FROM video_recordings v LEFT JOIN live_rooms r ON r."roomId" = v."roomId" WHERE ${where.join(' AND ')}`;
 
     const countSql = `SELECT COUNT(*)::int AS total ${from}`;
@@ -248,13 +262,25 @@ export class LiveAdminService {
       where.push(`(c.filename ILIKE ${add(kw)} OR r.title ILIKE ${add(kw)})`);
     }
     if (query.roomId) where.push(`c."roomId" = ${add(query.roomId)}`);
-    const from = `FROM coursewares c LEFT JOIN live_rooms r ON r."roomId" = c."roomId" WHERE ${where.join(' AND ')}`;
+    if (query.fromMs !== undefined) {
+      where.push(`c."createdAt" >= to_timestamp(${add(query.fromMs / 1000)})`);
+    }
+    if (query.toMs !== undefined) {
+      where.push(`c."createdAt" <= to_timestamp(${add(query.toMs / 1000)})`);
+    }
+    // M4：上传人展示名（LEFT JOIN users，无对应用户时回退 createUserId）
+    const from = `FROM coursewares c
+      LEFT JOIN live_rooms r ON r."roomId" = c."roomId"
+      LEFT JOIN users u ON u.id = c."createUserId"
+      WHERE ${where.join(' AND ')}`;
 
     const countSql = `SELECT COUNT(*)::int AS total ${from}`;
     const pageSql = `
       SELECT c.id, c."roomId" AS "roomId", COALESCE(r.title, '') AS "roomTitle",
              c.filename, c.filext, c.filesize, c.fileurl,
-             c."createUserId" AS "createUserId", c."createdAt" AS "createdAt"
+             c."createUserId" AS "createUserId",
+             COALESCE(u.username, c."createUserId"::text) AS "uploader",
+             c."createdAt" AS "createdAt"
       ${from}
       ORDER BY c."createdAt" DESC, c.id DESC
       LIMIT ${add(limit)} OFFSET ${add(offset)}`;
@@ -273,6 +299,7 @@ export class LiveAdminService {
       filesize: Number(row.filesize ?? 0),
       fileurl: String(row.fileurl ?? ''),
       createUserId: String(row.createUserId ?? ''),
+      uploader: String(row.uploader ?? ''),
       createdAt: iso(row.createdAt)
     }));
     return { total, items };

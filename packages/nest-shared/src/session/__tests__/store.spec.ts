@@ -15,7 +15,9 @@ function makeRedis() {
     set: vi.fn(async () => 'OK'),
     del: vi.fn(async () => 1),
     expire: vi.fn(async () => 1),
-    publish: vi.fn(async () => 0)
+    publish: vi.fn(async () => 0),
+    mget: vi.fn(async (_keys: string[]): Promise<(string | null)[]> => []),
+    scan: vi.fn(async (): Promise<[string, string[]]> => ['0', []])
   };
   return redis;
 }
@@ -165,7 +167,8 @@ describe('SessionService.revokeAllSessions', () => {
   it('有当前会话时广播 KickPayload 并删除记录', async () => {
     const { service, redis } = setup();
     redis.get.mockResolvedValueOnce('s-active');
-    await service.revokeAllSessions('g1');
+    const res = await service.revokeAllSessions('g1');
+    expect(res).toEqual({ ok: true, hadSession: true });
     expect(redis.publish).toHaveBeenCalledWith(
       SESSION_KICK_CHANNEL,
       JSON.stringify({ guid: 'g1', oldSid: 's-active' })
@@ -177,15 +180,65 @@ describe('SessionService.revokeAllSessions', () => {
   it('无当前会话时仍删除 key（幂等），不广播', async () => {
     const { service, redis } = setup();
     redis.get.mockResolvedValueOnce(null);
-    await service.revokeAllSessions('g1');
+    const res = await service.revokeAllSessions('g1');
+    expect(res).toEqual({ ok: true, hadSession: false });
     expect(redis.publish).not.toHaveBeenCalled();
     expect(redis.del).toHaveBeenCalledWith(sessionKey('g1'));
   });
 
-  it('Redis 故障时吞掉错误仅记录', async () => {
+  // admin-console P0-4：故障须如实返回 ok=false，调用方据此记 degraded，不得记成功
+  it('Redis 故障时返回 ok=false（degraded），调用方可如实反馈', async () => {
     const { service, redis } = setup();
     redis.get.mockRejectedValueOnce(new Error('down'));
-    await expect(service.revokeAllSessions('g1')).resolves.toBeUndefined();
+    await expect(service.revokeAllSessions('g1')).resolves.toEqual({
+      ok: false,
+      hadSession: false
+    });
     expect(errSpy).toHaveBeenCalledWith('revokeAllSessions failed for guid=g1: Error: down');
+  });
+});
+
+// admin-console P0（U1 在线状态列 / online 筛选）
+describe('SessionService.getOnlineStatus', () => {
+  it('空入参直接返回空 Map，不打 Redis', async () => {
+    const { service, redis } = setup();
+    expect(await service.getOnlineStatus([])).toEqual(new Map());
+    expect(redis.mget).not.toHaveBeenCalled();
+  });
+
+  it('mget 命中 → true，未命中 → false', async () => {
+    const { service, redis } = setup();
+    redis.mget.mockResolvedValueOnce(['sid-1', null]);
+    const map = await service.getOnlineStatus(['g1', 'g2']);
+    expect(map?.get('g1')).toBe(true);
+    expect(map?.get('g2')).toBe(false);
+    expect(redis.mget).toHaveBeenCalledWith([sessionKey('g1'), sessionKey('g2')]);
+  });
+
+  // 降级契约：Redis 故障返回 null，调用方展示「暂不可用」而非「离线」
+  it('Redis 故障返回 null（降级），不抛错', async () => {
+    const { service, redis } = setup();
+    redis.mget.mockRejectedValueOnce(new Error('down'));
+    expect(await service.getOnlineStatus(['g1'])).toBeNull();
+    expect(errSpy).toHaveBeenCalled();
+  });
+});
+
+describe('SessionService.listOnlineGuids', () => {
+  it('SCAN 聚合全部 session:* key 并剥离前缀', async () => {
+    const { service, redis } = setup();
+    redis.scan
+      .mockResolvedValueOnce(['5', ['session:g1', 'session:g2']])
+      .mockResolvedValueOnce(['0', ['session:g3']]);
+    expect(await service.listOnlineGuids()).toEqual(['g1', 'g2', 'g3']);
+    expect(redis.scan).toHaveBeenCalledWith('0', 'MATCH', 'session:*', 'COUNT', 1000);
+  });
+
+  // 故障契约：null ≠ 空数组——前者是「不可用」，后者才是「无人在线」
+  it('Redis 故障返回 null（不可用），不得当作无人在线', async () => {
+    const { service, redis } = setup();
+    redis.scan.mockRejectedValueOnce(new Error('down'));
+    expect(await service.listOnlineGuids()).toBeNull();
+    expect(errSpy).toHaveBeenCalled();
   });
 });

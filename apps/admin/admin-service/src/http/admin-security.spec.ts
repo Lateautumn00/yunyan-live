@@ -7,9 +7,11 @@ import { AdminJwtStrategy } from '@yunyan-live/nest-shared';
 import {
   AdminListQueryDto,
   AuditLogQueryDto,
+  BanUserDto,
   ChangeOwnPasswordDto,
   CreateAdminDto,
   DeleteRecordingsDto,
+  ForceOfflineDto,
   ResetPasswordDto
 } from './dto/admin-http.dto';
 import { LoginThrottleGuard } from './login-throttle.guard';
@@ -69,13 +71,25 @@ describe('HTTP DTO 校验', () => {
     expect(dto.pageSize).toBeUndefined();
   });
 
-  it('录像删除 DTO：ids 逐个字符串，条件校验在 controller', async () => {
+  it('录像删除 DTO：ids 逐个字符串，条件校验在 controller；A5 原因必填', async () => {
     const dto = plainToInstance(DeleteRecordingsDto, {
       by: 'video',
-      ids: ['not-a-uuid']
+      ids: ['not-a-uuid'],
+      reason: '违规内容'
     });
     expect(await validate(dto)).toEqual([]);
     expect(await errorsOf(DeleteRecordingsDto, { by: 'other', ids: [] })).toContain('by');
+    // A5：缺 reason 校验失败（敏感操作原因全站必填）
+    expect(await errorsOf(DeleteRecordingsDto, { by: 'video', ids: [] })).toContain('reason');
+  });
+
+  // A5/U6：封禁与强制下线原因必填（不提供「或仅弹窗」路径）
+  it('封禁/强制下线 DTO：reason 必填', async () => {
+    expect(await errorsOf(BanUserDto, {})).toContain('reason');
+    expect(await errorsOf(BanUserDto, { reason: '' })).toContain('reason');
+    expect(await errorsOf(BanUserDto, { reason: '刷屏骚扰' })).toEqual([]);
+    expect(await errorsOf(ForceOfflineDto, {})).toContain('reason');
+    expect(await errorsOf(ForceOfflineDto, { reason: '异地登录' })).toEqual([]);
   });
 });
 
@@ -373,6 +387,7 @@ describe('录像删除 id 条件校验', () => {
     return new AdminHttpController(
       {} as never,
       live as never,
+      {} as never,
       {} as never,
       {} as never,
       {} as never,
