@@ -833,18 +833,27 @@ export class LiveAdminService {
               COALESCE(a.online_sec, 0) AS online_sec
        FROM generate_series($1::timestamptz, $2::timestamptz, $3::interval) g(bucket)
        LEFT JOIN LATERAL (
-         SELECT COUNT(*) FILTER (WHERE r."liveStartedAt" IS NOT NULL)::int AS started,
-                AVG(EXTRACT(EPOCH FROM (MAX(COALESCE(w.left_at, now())) - MIN(w.joined_at))))
-                  FILTER (WHERE r."liveStartedAt" IS NOT NULL) AS avg_sec,
-                SUM(EXTRACT(EPOCH FROM (COALESCE(w.left_at, now()) - w.joined_at))) AS online_sec
-         FROM live_rooms r
-         LEFT JOIN user_watch_times w
-           ON w.room_id = r."roomId" AND w.joined_at >= g.bucket
-          AND w.joined_at < g.bucket + $3::interval
-         WHERE r."deletedAt" IS NULL
-           AND r."startTime" >= g.bucket
-           AND r."startTime" < g.bucket + $3::interval
-           ${teacherCond}
+         -- 先按房间分组算跨度（Postgres 禁止 AVG 内嵌 MAX/MIN 聚合），外层再求均值
+         SELECT COUNT(*) FILTER (WHERE p.started)::int AS started,
+                AVG(p.span_sec) FILTER (WHERE p.started) AS avg_sec,
+                SUM(p.online_sec) AS online_sec
+         FROM (
+           SELECT r."roomId",
+                  r."liveStartedAt" IS NOT NULL AS started,
+                  EXTRACT(EPOCH FROM (MAX(COALESCE(w.left_at, now())) - MIN(w.joined_at)))
+                    AS span_sec,
+                  SUM(EXTRACT(EPOCH FROM (COALESCE(w.left_at, now()) - w.joined_at)))
+                    AS online_sec
+           FROM live_rooms r
+           LEFT JOIN user_watch_times w
+             ON w.room_id = r."roomId" AND w.joined_at >= g.bucket
+            AND w.joined_at < g.bucket + $3::interval
+           WHERE r."deletedAt" IS NULL
+             AND r."startTime" >= g.bucket
+             AND r."startTime" < g.bucket + $3::interval
+             ${teacherCond}
+           GROUP BY r."roomId", r."liveStartedAt"
+         ) p
        ) a ON true
        ORDER BY g.bucket`,
       params

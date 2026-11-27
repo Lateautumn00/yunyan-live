@@ -486,7 +486,7 @@ export class AdminService {
       toMs: data.to_ms,
       granularity: data.granularity === 'week' ? 'week' : 'day'
     });
-    return ok(result) as unknown as RegistrationTrendResult;
+    return ok({ data: result }) as unknown as RegistrationTrendResult;
   }
 
   /** W4 课堂趋势（P1a-7）：分桶开播数/平均时长/平均在线，granularity 白名单在 service 收口 */
@@ -502,7 +502,7 @@ export class AdminService {
       granularity: data.granularity === 'week' ? 'week' : 'day',
       teacherId: data.teacher_id || undefined
     });
-    return ok(result) as unknown as RoomTrendResult;
+    return ok({ data: result }) as unknown as RoomTrendResult;
   }
 
   /** W5 出勤概览（P1a-7）：平均出勤率/轮次/未签人数 */
@@ -514,7 +514,7 @@ export class AdminService {
       fromMs: data.from_ms,
       toMs: data.to_ms
     });
-    return ok(result) as unknown as AttendanceOverviewResult;
+    return ok({ data: result }) as unknown as AttendanceOverviewResult;
   }
 
   /** O4 房间在线明细（P1a-10）：课堂在线（left_at IS NULL）按房间聚合 */

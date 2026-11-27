@@ -67,3 +67,45 @@ describe('AdminService.adminLogin 信封', () => {
     expect((err.getError() as { code: number }).code).toBe(status.FAILED_PRECONDITION);
   });
 });
+
+/**
+ * 回归点（P1a 线上事故 2026-11-27）：趋势类端点必须返回 `{ code, msg, data }` 且业务结果在
+ * data 里。曾写成 `ok(result)` 把 points/roleDist 平铺到顶层，控制器读 `result.data` 得
+ * undefined，响应缺 data → 前端 `data.points.length` 直接渲染崩溃。
+ */
+describe('AdminService 趋势类端点信封', () => {
+  function buildTrend() {
+    const trendPayload = { points: [{ bucket: '2026-11-01', total: 1, teachers: 1, students: 0 }] };
+    const usersAdmin = { registrationTrend: vi.fn().mockResolvedValue(trendPayload) };
+    const liveAdmin = {
+      getRoomTrend: vi.fn().mockResolvedValue(trendPayload),
+      getAttendanceOverview: vi.fn().mockResolvedValue({ avgAttendanceRate: 0.9 })
+    };
+    const service = new AdminService(
+      {} as never,
+      usersAdmin as never,
+      liveAdmin as never,
+      {} as never,
+      {} as never
+    );
+    return { service, usersAdmin, liveAdmin };
+  }
+
+  it('registrationTrend：结果包在 data，顶层不平铺 points', async () => {
+    const { service } = buildTrend();
+    const res = await service.registrationTrend({ from_ms: 0, to_ms: 1, granularity: 'day' });
+    expect(res.data.points).toHaveLength(1);
+    expect((res as unknown as Record<string, unknown>).points).toBeUndefined();
+  });
+
+  it('getRoomTrend / getAttendanceOverview：同样 data 包装', async () => {
+    const { service } = buildTrend();
+    const trend = await service.getRoomTrend({ from_ms: 0, to_ms: 1, granularity: 'day' });
+    expect(trend.data.points).toHaveLength(1);
+    expect((trend as unknown as Record<string, unknown>).points).toBeUndefined();
+
+    const att = await service.getAttendanceOverview({ from_ms: 0, to_ms: 1 });
+    expect(att.data.avgAttendanceRate).toBe(0.9);
+    expect((att as unknown as Record<string, unknown>).avgAttendanceRate).toBeUndefined();
+  });
+});
